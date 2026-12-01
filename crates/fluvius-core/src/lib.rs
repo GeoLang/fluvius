@@ -12,6 +12,7 @@ pub mod pipeline;
 pub mod replay;
 pub mod spatial_index;
 pub mod state;
+pub mod timestamp_text;
 pub mod topology;
 pub mod watermark;
 pub mod window;

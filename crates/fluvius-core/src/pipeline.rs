@@ -1,6 +1,6 @@
 //! Stream processing pipeline — connects sources, operators, and sinks.
 
-use chrono::Duration;
+use jiff::SignedDuration;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -105,13 +105,16 @@ impl Pipeline {
 
     /// Expire stateful stages when a tumbling (or other) window closes, using
     /// event-time watermarks. Late events past `max_lateness` are dropped.
-    pub fn set_window(&mut self, strategy: WindowStrategy, max_lateness: Duration) {
+    pub fn set_window(&mut self, strategy: WindowStrategy, max_lateness: SignedDuration) {
         self.windows = Some(WindowManager::new(strategy));
         self.watermark = Some(Watermark::new(max_lateness));
     }
 
     pub fn set_window_lateness_secs(&mut self, strategy: WindowStrategy, max_lateness_secs: u64) {
-        self.set_window(strategy, Duration::seconds(max_lateness_secs as i64));
+        self.set_window(
+            strategy,
+            SignedDuration::from_secs(max_lateness_secs as i64),
+        );
     }
 
     /// Append a stage to the operator chain.
@@ -273,7 +276,7 @@ mod tests {
     use super::*;
     use crate::operator::{FilterOperator, RateLimiter};
     use crate::window::WindowStrategy;
-    use chrono::DateTime;
+    use jiff::Timestamp;
 
     #[tokio::test]
     async fn test_pipeline_basic() {
@@ -570,17 +573,22 @@ mod tests {
         pipeline.add_stage(Stage::Stateful(Box::new(Counter { seen: 0 })));
         pipeline.set_window(
             WindowStrategy::Tumbling {
-                duration: Duration::seconds(10),
+                duration: SignedDuration::from_secs(10),
             },
-            Duration::seconds(0),
+            SignedDuration::from_secs(0),
         );
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         let (tx_in, rx_in) = mpsc::channel(10);
         let (tx_out, mut rx_out) = mpsc::channel(10);
         tx_in.send(Event::new("v1", 0.0, 0.0, ts)).await.unwrap();
         tx_in
-            .send(Event::new("v1", 0.0, 0.0, ts + Duration::seconds(11)))
+            .send(Event::new(
+                "v1",
+                0.0,
+                0.0,
+                ts + SignedDuration::from_secs(11),
+            ))
             .await
             .unwrap();
         drop(tx_in);
@@ -601,14 +609,22 @@ mod tests {
     async fn count_window_flushes_stateful_when_it_fills() {
         let mut pipeline = Pipeline::new("count-windows");
         pipeline.add_stage(Stage::Stateful(Box::new(Counter { seen: 0 })));
-        pipeline.set_window(WindowStrategy::Count { size: 3 }, Duration::seconds(0));
+        pipeline.set_window(
+            WindowStrategy::Count { size: 3 },
+            SignedDuration::from_secs(0),
+        );
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         let (tx_in, rx_in) = mpsc::channel(10);
         let (tx_out, mut rx_out) = mpsc::channel(10);
         for i in 0..4 {
             tx_in
-                .send(Event::new("v1", 0.0, 0.0, ts + Duration::seconds(i)))
+                .send(Event::new(
+                    "v1",
+                    0.0,
+                    0.0,
+                    ts + SignedDuration::from_secs(i),
+                ))
                 .await
                 .unwrap();
         }
@@ -729,17 +745,22 @@ mod tests {
         pipeline.add_operator(Arc::new(FilterOperator::new("pass", |_| true)));
         pipeline.set_window(
             WindowStrategy::Tumbling {
-                duration: Duration::seconds(10),
+                duration: SignedDuration::from_secs(10),
             },
-            Duration::seconds(2),
+            SignedDuration::from_secs(2),
         );
 
-        let ts = DateTime::from_timestamp(100, 0).unwrap();
+        let ts = Timestamp::from_second(100).unwrap();
         let (tx_in, rx_in) = mpsc::channel(10);
         let (tx_out, _rx_out) = mpsc::channel(10);
         tx_in.send(Event::new("v1", 0.0, 0.0, ts)).await.unwrap();
         tx_in
-            .send(Event::new("v2", 0.0, 0.0, ts - Duration::seconds(10)))
+            .send(Event::new(
+                "v2",
+                0.0,
+                0.0,
+                ts - SignedDuration::from_secs(10),
+            ))
             .await
             .unwrap();
         drop(tx_in);

@@ -9,6 +9,7 @@ use fluvius_connectors::file;
 use fluvius_core::event::Event;
 use fluvius_core::operator::FilterOperator;
 use fluvius_core::pipeline::Pipeline;
+use fluvius_core::timestamp_text::human_readable;
 use fluvius_core::topology::{TopologyConfig, load_topology};
 use fluvius_geo::geofence::{GeofenceOperator, GeofenceZone};
 use fluvius_geo::proximity::ProximityOperator;
@@ -247,7 +248,7 @@ async fn cmd_geofence(input: &std::path::Path, bounds: &str, zone_name: &str) {
         for out in &outputs {
             println!(
                 "[{}] {} — {} zone '{}'",
-                out.source_event.timestamp,
+                human_readable(out.source_event.timestamp),
                 out.source_event.entity_id,
                 out.payload["event"],
                 out.payload["zone"]
@@ -278,7 +279,7 @@ async fn cmd_proximity(input: &std::path::Path, threshold: f64) {
         for out in &outputs {
             println!(
                 "[{}] PROXIMITY: {} ↔ {} ({:.1}m)",
-                out.source_event.timestamp,
+                human_readable(out.source_event.timestamp),
                 out.payload["entity_a"],
                 out.payload["entity_b"],
                 out.payload["distance_meters"].as_f64().unwrap_or(0.0)
@@ -310,7 +311,7 @@ async fn cmd_trajectory(input: &std::path::Path, max_speed: f64) {
             if out.payload["alert"] == "speed_anomaly" {
                 println!(
                     "[{}] ANOMALY: {} speed={:.1} m/s (max={:.1})",
-                    out.source_event.timestamp,
+                    human_readable(out.source_event.timestamp),
                     out.payload["entity_id"],
                     out.payload["computed_speed_mps"].as_f64().unwrap_or(0.0),
                     max_speed

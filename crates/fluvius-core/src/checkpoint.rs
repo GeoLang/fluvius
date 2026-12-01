@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::state::StateStore;
@@ -12,7 +12,8 @@ use crate::state::StateStore;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub id: u64,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    pub timestamp: Timestamp,
     pub entries: Vec<(String, serde_json::Value)>,
 }
 
@@ -52,7 +53,7 @@ impl CheckpointManager {
 
         let cp = Checkpoint {
             id: self.next_id,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             entries,
         };
 
@@ -142,6 +143,28 @@ mod tests {
         assert_eq!(restored.id, 0);
         assert!(new_state.get("key1").is_some());
         assert!(new_state.get("key2").is_some());
+    }
+
+    #[test]
+    fn test_restores_a_checkpoint_with_a_nanosecond_timestamp() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("checkpoint_00000000.json"),
+            r#"{"id":0,"timestamp":"2026-09-23T00:00:00.123456789Z","entries":[["k",1]]}"#,
+        )
+        .unwrap();
+
+        let state = StateStore::new();
+        let restored = CheckpointManager::new(tmp.path(), 3)
+            .unwrap()
+            .restore_latest(&state)
+            .unwrap()
+            .expect("the checkpoint file parses");
+        assert_eq!(
+            restored.timestamp,
+            Timestamp::new(1_790_121_600, 123_456_789).unwrap()
+        );
+        assert_eq!(state.get("k").unwrap().value, 1);
     }
 
     #[test]

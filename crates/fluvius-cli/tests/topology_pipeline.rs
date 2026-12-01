@@ -1,10 +1,10 @@
 //! A TOML topology chaining a filter with two stateful spatial operators, run
 //! end to end over the file connector.
 
-use chrono::{Duration, Utc};
 use fluvius_cli::topology_run;
 use fluvius_core::event::Event;
 use fluvius_core::topology::parse_topology;
+use jiff::{SignedDuration, Timestamp};
 
 #[tokio::test]
 async fn topology_chains_filter_geofence_and_trajectory() {
@@ -12,14 +12,26 @@ async fn topology_chains_filter_geofence_and_trajectory() {
     let input = dir.path().join("in.jsonl");
     let output = dir.path().join("out.jsonl");
 
-    let start = Utc::now();
+    let start = Timestamp::now();
     let events = [
         // outside the depot
         Event::new("truck-1", 10.05, 20.0, start).with_speed(10.0),
         // enters the depot
-        Event::new("truck-1", 10.0, 20.0, start + Duration::seconds(300)).with_speed(10.0),
+        Event::new(
+            "truck-1",
+            10.0,
+            20.0,
+            start + SignedDuration::from_secs(300),
+        )
+        .with_speed(10.0),
         // still inside, no new geofence alert
-        Event::new("truck-1", 10.001, 20.001, start + Duration::seconds(600)).with_speed(10.0),
+        Event::new(
+            "truck-1",
+            10.001,
+            20.001,
+            start + SignedDuration::from_secs(600),
+        )
+        .with_speed(10.0),
         // dropped by the filter, so it must never reach the geofence
         Event::new("parked", 10.0, 20.0, start).with_speed(0.0),
     ];
@@ -142,14 +154,20 @@ fn parse_jsonl(written: &str) -> Vec<serde_json::Value> {
 /// The three-operator chain the docs advertise, run end to end without a broker.
 #[tokio::test]
 async fn topology_chains_filter_geofence_and_proximity() {
-    let start = Utc::now();
+    let start = Timestamp::now();
     let events = [
         Event::new("truck-1", 11.0, 21.0, start).with_speed(10.0),
-        Event::new("truck-1", 10.0, 20.0, start + Duration::seconds(60)).with_speed(10.0),
+        Event::new("truck-1", 10.0, 20.0, start + SignedDuration::from_secs(60)).with_speed(10.0),
         // ~52m from truck-1, inside the same zone
-        Event::new("van-2", 10.0005, 20.0, start + Duration::seconds(120)).with_speed(5.0),
+        Event::new(
+            "van-2",
+            10.0005,
+            20.0,
+            start + SignedDuration::from_secs(120),
+        )
+        .with_speed(5.0),
         // dropped by the filter
-        Event::new("parked", 10.0, 20.0, start + Duration::seconds(180)).with_speed(0.0),
+        Event::new("parked", 10.0, 20.0, start + SignedDuration::from_secs(180)).with_speed(0.0),
     ];
 
     let outputs = run_over_files(
@@ -200,12 +218,18 @@ radius_m = 200.0
 /// An entity that leaves and comes back is reported each time.
 #[tokio::test]
 async fn topology_reports_repeated_geofence_transitions() {
-    let start = Utc::now();
+    let start = Timestamp::now();
     let path = [(10.0, 0), (11.0, 60), (10.0, 120), (11.0, 180)];
     let events: Vec<Event> = path
         .iter()
         .map(|(lon, offset)| {
-            Event::new("truck-1", *lon, 20.0, start + Duration::seconds(*offset)).with_speed(10.0)
+            Event::new(
+                "truck-1",
+                *lon,
+                20.0,
+                start + SignedDuration::from_secs(*offset),
+            )
+            .with_speed(10.0)
         })
         .collect();
 
@@ -275,11 +299,11 @@ path = "in.jsonl"
 /// means exactly the first event gets through.
 #[tokio::test]
 async fn topology_rate_limit_drops_events_before_the_next_operator() {
-    let start = Utc::now();
+    let start = Timestamp::now();
     let events: Vec<Event> = ["truck-1", "truck-2", "truck-3", "truck-4"]
         .iter()
         .enumerate()
-        .map(|(i, id)| Event::new(*id, 10.0, 20.0, start + Duration::seconds(i as i64)))
+        .map(|(i, id)| Event::new(*id, 10.0, 20.0, start + SignedDuration::from_secs(i as i64)))
         .collect();
 
     let outputs = run_over_files(
@@ -320,12 +344,12 @@ async fn topology_replays_a_recorded_file() {
     let input = dir.path().join("history.jsonl");
     let output = dir.path().join("out.jsonl");
 
-    let start = Utc::now();
+    let start = Timestamp::now();
     let events = [
         Event::new("truck-1", 0.0, 0.0, start).with_speed(10.0),
         // an hour later in the recording, replayed without the wait
-        Event::new("truck-2", 0.0, 0.0, start + Duration::hours(1)).with_speed(0.0),
-        Event::new("truck-3", 0.0, 0.0, start + Duration::hours(2)).with_speed(20.0),
+        Event::new("truck-2", 0.0, 0.0, start + SignedDuration::from_hours(1)).with_speed(0.0),
+        Event::new("truck-3", 0.0, 0.0, start + SignedDuration::from_hours(2)).with_speed(20.0),
     ];
     let lines: Vec<String> = events
         .iter()

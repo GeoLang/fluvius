@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
@@ -44,20 +44,14 @@ impl Replayer {
         let start_wall = tokio::time::Instant::now();
         let first_ts = events[0].timestamp;
         let last_ts = events.last().unwrap().timestamp;
-        stats.original_duration_ms = last_ts
-            .signed_duration_since(first_ts)
-            .num_milliseconds()
-            .unsigned_abs();
+        stats.original_duration_ms =
+            last_ts.duration_since(first_ts).as_millis().unsigned_abs() as u64;
 
-        let mut prev_ts: Option<DateTime<Utc>> = None;
+        let mut prev_ts: Option<Timestamp> = None;
 
         for event in events {
             if let Some(prev) = prev_ts {
-                let gap = event
-                    .timestamp
-                    .signed_duration_since(prev)
-                    .num_milliseconds()
-                    .max(0) as u64;
+                let gap = event.timestamp.duration_since(prev).as_millis().max(0) as u64;
 
                 let delay = match self.speed {
                     ReplaySpeed::RealTime => Duration::from_millis(gap),
@@ -105,18 +99,18 @@ impl ReplayStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     #[tokio::test]
     async fn test_replay_max_speed() {
         let replayer = Replayer::new(ReplaySpeed::MaxSpeed);
         let (tx, mut rx) = mpsc::channel(100);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![
             Event::new("v1", 0.0, 0.0, now),
-            Event::new("v1", 1.0, 1.0, now + TimeDelta::seconds(60)),
-            Event::new("v1", 2.0, 2.0, now + TimeDelta::seconds(120)),
+            Event::new("v1", 1.0, 1.0, now + SignedDuration::from_secs(60)),
+            Event::new("v1", 2.0, 2.0, now + SignedDuration::from_secs(120)),
         ];
 
         let stats = replayer.replay(events, tx).await;
@@ -136,10 +130,10 @@ mod tests {
         let replayer = Replayer::new(ReplaySpeed::Multiplied(100.0));
         let (tx, _rx) = mpsc::channel(100);
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         let events = vec![
             Event::new("v1", 0.0, 0.0, now),
-            Event::new("v1", 1.0, 1.0, now + TimeDelta::seconds(1)),
+            Event::new("v1", 1.0, 1.0, now + SignedDuration::from_secs(1)),
         ];
 
         let stats = replayer.replay(events, tx).await;

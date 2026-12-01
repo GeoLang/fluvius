@@ -1,6 +1,6 @@
 //! Stream events — the fundamental data unit.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -10,7 +10,8 @@ pub struct Event {
     /// Unique event identifier.
     pub id: String,
     /// Event timestamp (event time, not processing time).
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    pub timestamp: Timestamp,
     /// Entity this event belongs to (e.g., vehicle ID).
     pub entity_id: String,
     /// Longitude.
@@ -30,7 +31,7 @@ pub struct Event {
 
 impl Event {
     /// Create a new event with minimal fields.
-    pub fn new(entity_id: impl Into<String>, lon: f64, lat: f64, timestamp: DateTime<Utc>) -> Self {
+    pub fn new(entity_id: impl Into<String>, lon: f64, lat: f64, timestamp: Timestamp) -> Self {
         Self {
             id: uuid_v4(),
             timestamp,
@@ -46,7 +47,7 @@ impl Event {
 
     /// Create an event with the current time.
     pub fn now(entity_id: impl Into<String>, lon: f64, lat: f64) -> Self {
-        Self::new(entity_id, lon, lat, Utc::now())
+        Self::new(entity_id, lon, lat, Timestamp::now())
     }
 
     /// Add a property to the event.
@@ -121,6 +122,48 @@ mod tests {
         let deserialized: Event = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.entity_id, "test");
         assert!((deserialized.lon - 1.0).abs() < 1e-10);
+    }
+
+    fn serialized_timestamp(second: i64, nanosecond: i32) -> String {
+        let timestamp = Timestamp::new(second, nanosecond).unwrap();
+        let json = serde_json::to_value(Event::new("v1", 0.0, 0.0, timestamp)).unwrap();
+        json["timestamp"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_event_timestamp_fraction_has_zero_three_six_or_nine_digits() {
+        const SEPTEMBER_23_2026: i64 = 1_790_121_600;
+        assert_eq!(
+            serialized_timestamp(SEPTEMBER_23_2026, 0),
+            "2026-09-23T00:00:00Z"
+        );
+        assert_eq!(
+            serialized_timestamp(SEPTEMBER_23_2026, 500_000_000),
+            "2026-09-23T00:00:00.500Z"
+        );
+        assert_eq!(
+            serialized_timestamp(SEPTEMBER_23_2026, 123_450_000),
+            "2026-09-23T00:00:00.123450Z"
+        );
+        assert_eq!(
+            serialized_timestamp(SEPTEMBER_23_2026, 1),
+            "2026-09-23T00:00:00.000000001Z"
+        );
+    }
+
+    #[test]
+    fn test_event_timestamp_with_an_offset_and_a_utc_suffix_deserializes() {
+        let expected = Timestamp::new(1_790_121_600, 250_000_000).unwrap();
+        for timestamp in [
+            "2026-09-23T02:00:00.25+02:00",
+            "2026-09-23 00:00:00.250 UTC",
+        ] {
+            let json = format!(
+                r#"{{"id":"e1","timestamp":"{timestamp}","entity_id":"v1","lon":1.0,"lat":2.0,"altitude":null,"heading":null,"speed":null}}"#
+            );
+            let event: Event = serde_json::from_str(&json).unwrap();
+            assert_eq!(event.timestamp, expected, "{timestamp}");
+        }
     }
 
     #[test]

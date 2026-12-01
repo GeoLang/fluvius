@@ -1,20 +1,23 @@
 //! Windowing strategies for stream aggregation.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::event::Event;
 
 /// Window assignment strategy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum WindowStrategy {
     /// Fixed-size non-overlapping windows.
-    Tumbling { duration: Duration },
+    Tumbling { duration: SignedDuration },
     /// Overlapping windows with a slide interval.
-    Sliding { size: Duration, slide: Duration },
+    Sliding {
+        size: SignedDuration,
+        slide: SignedDuration,
+    },
     /// Session windows that close after inactivity.
-    Session { gap: Duration },
+    Session { gap: SignedDuration },
     /// Count-based windows.
     Count { size: usize },
 }
@@ -23,15 +26,17 @@ pub enum WindowStrategy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
     /// Window start time.
-    pub start: DateTime<Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    pub start: Timestamp,
     /// Window end time.
-    pub end: DateTime<Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    pub end: Timestamp,
     /// Events in this window, keyed by entity_id.
     pub events: HashMap<String, Vec<Event>>,
 }
 
 impl Window {
-    pub fn new(start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+    pub fn new(start: Timestamp, end: Timestamp) -> Self {
         Self {
             start,
             end,
@@ -53,7 +58,7 @@ impl Window {
     }
 
     /// Check if a timestamp falls within this window.
-    pub fn contains(&self, ts: &DateTime<Utc>) -> bool {
+    pub fn contains(&self, ts: &Timestamp) -> bool {
         *ts >= self.start && *ts < self.end
     }
 
@@ -67,6 +72,10 @@ impl Window {
 pub struct WindowManager {
     strategy: WindowStrategy,
     windows: Vec<Window>,
+}
+
+fn whole_millis(duration: SignedDuration) -> i64 {
+    i64::try_from(duration.as_millis()).expect("window durations fit in i64 milliseconds")
 }
 
 impl WindowManager {
@@ -84,12 +93,12 @@ impl WindowManager {
 
         match &self.strategy {
             WindowStrategy::Tumbling { duration } => {
-                let duration_ms = duration.num_milliseconds();
+                let duration_ms = whole_millis(*duration);
                 if duration_ms <= 0 {
                     return assigned;
                 }
-                let window_start_ms = (ts.timestamp_millis() / duration_ms) * duration_ms;
-                let window_start = DateTime::from_timestamp_millis(window_start_ms).unwrap();
+                let window_start_ms = (ts.as_millisecond() / duration_ms) * duration_ms;
+                let window_start = Timestamp::from_millisecond(window_start_ms).unwrap();
                 let window_end = window_start + *duration;
 
                 // Find or create the window
@@ -107,19 +116,19 @@ impl WindowManager {
                 assigned.push(idx);
             }
             WindowStrategy::Sliding { size, slide } => {
-                let size_ms = size.num_milliseconds();
-                let slide_ms = slide.num_milliseconds();
+                let size_ms = whole_millis(*size);
+                let slide_ms = whole_millis(*slide);
                 if size_ms <= 0 || slide_ms <= 0 {
                     return assigned;
                 }
 
                 // Event belongs to all windows where start <= ts < start + size
-                let ts_ms = ts.timestamp_millis();
+                let ts_ms = ts.as_millisecond();
                 let earliest_start = ((ts_ms - size_ms + slide_ms) / slide_ms) * slide_ms;
 
                 let mut start_ms = earliest_start;
                 while start_ms <= ts_ms {
-                    let window_start = DateTime::from_timestamp_millis(start_ms).unwrap();
+                    let window_start = Timestamp::from_millisecond(start_ms).unwrap();
                     let window_end = window_start + *size;
 
                     if ts >= window_start && ts < window_end {
@@ -193,7 +202,7 @@ impl WindowManager {
 
     /// Get expired windows: time-based when `end` is at or before the watermark,
     /// count-based when `count() >= size`.
-    pub fn expire(&mut self, watermark: &DateTime<Utc>) -> Vec<Window> {
+    pub fn expire(&mut self, watermark: &Timestamp) -> Vec<Window> {
         let count_size = if let WindowStrategy::Count { size } = &self.strategy {
             Some(*size)
         } else {
@@ -232,14 +241,14 @@ mod tests {
     #[test]
     fn test_tumbling_window() {
         let strategy = WindowStrategy::Tumbling {
-            duration: Duration::seconds(10),
+            duration: SignedDuration::from_secs(10),
         };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         let e1 = Event::new("a", 0.0, 0.0, ts);
-        let e2 = Event::new("b", 1.0, 1.0, ts + Duration::seconds(3));
-        let e3 = Event::new("a", 2.0, 2.0, ts + Duration::seconds(11));
+        let e2 = Event::new("b", 1.0, 1.0, ts + SignedDuration::from_secs(3));
+        let e3 = Event::new("a", 2.0, 2.0, ts + SignedDuration::from_secs(11));
 
         let idx1 = mgr.assign(e1);
         let idx2 = mgr.assign(e2);
@@ -256,12 +265,12 @@ mod tests {
     #[test]
     fn test_sliding_window() {
         let strategy = WindowStrategy::Sliding {
-            size: Duration::seconds(10),
-            slide: Duration::seconds(5),
+            size: SignedDuration::from_secs(10),
+            slide: SignedDuration::from_secs(5),
         };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1007, 0).unwrap();
+        let ts = Timestamp::from_second(1007).unwrap();
         let e1 = Event::new("a", 0.0, 0.0, ts);
 
         let assigned = mgr.assign(e1);
@@ -272,14 +281,14 @@ mod tests {
     #[test]
     fn test_session_window() {
         let strategy = WindowStrategy::Session {
-            gap: Duration::seconds(5),
+            gap: SignedDuration::from_secs(5),
         };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         let e1 = Event::new("a", 0.0, 0.0, ts);
-        let e2 = Event::new("a", 1.0, 1.0, ts + Duration::seconds(3));
-        let e3 = Event::new("a", 2.0, 2.0, ts + Duration::seconds(20));
+        let e2 = Event::new("a", 1.0, 1.0, ts + SignedDuration::from_secs(3));
+        let e3 = Event::new("a", 2.0, 2.0, ts + SignedDuration::from_secs(20));
 
         mgr.assign(e1);
         mgr.assign(e2);
@@ -296,13 +305,13 @@ mod tests {
         let strategy = WindowStrategy::Count { size: 3 };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         for i in 0..7 {
             let e = Event::new(
                 format!("e{i}"),
                 i as f64,
                 0.0,
-                ts + Duration::seconds(i as i64),
+                ts + SignedDuration::from_secs(i as i64),
             );
             mgr.assign(e);
         }
@@ -325,13 +334,13 @@ mod tests {
         let strategy = WindowStrategy::Count { size: 3 };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         for i in 0..3 {
             mgr.assign(Event::new(
                 format!("e{i}"),
                 i as f64,
                 0.0,
-                ts + Duration::seconds(i as i64),
+                ts + SignedDuration::from_secs(i as i64),
             ));
         }
 
@@ -346,11 +355,16 @@ mod tests {
         let strategy = WindowStrategy::Count { size: 3 };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         mgr.assign(Event::new("e0", 0.0, 0.0, ts));
-        mgr.assign(Event::new("e1", 1.0, 0.0, ts + Duration::seconds(1)));
+        mgr.assign(Event::new(
+            "e1",
+            1.0,
+            0.0,
+            ts + SignedDuration::from_secs(1),
+        ));
 
-        let expired = mgr.expire(&(ts + Duration::hours(24)));
+        let expired = mgr.expire(&(ts + SignedDuration::from_hours(24)));
         assert!(expired.is_empty());
         assert_eq!(mgr.windows().len(), 1);
         assert_eq!(mgr.windows()[0].count(), 2);
@@ -361,31 +375,46 @@ mod tests {
     #[test]
     fn test_window_snapshot_carries_open_windows() {
         let mut mgr = WindowManager::new(WindowStrategy::Count { size: 3 });
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         mgr.assign(Event::new("e0", 0.0, 0.0, ts));
-        mgr.assign(Event::new("e1", 1.0, 0.0, ts + Duration::seconds(1)));
+        mgr.assign(Event::new(
+            "e1",
+            1.0,
+            0.0,
+            ts + SignedDuration::from_secs(1),
+        ));
 
         let mut resumed = WindowManager::new(WindowStrategy::Count { size: 3 });
         resumed.restore(mgr.snapshot());
         assert_eq!(resumed.windows().len(), 1);
         assert_eq!(resumed.windows()[0].count(), 2);
 
-        resumed.assign(Event::new("e2", 2.0, 0.0, ts + Duration::seconds(2)));
+        resumed.assign(Event::new(
+            "e2",
+            2.0,
+            0.0,
+            ts + SignedDuration::from_secs(2),
+        ));
         assert_eq!(resumed.expire(&ts).len(), 1);
     }
 
     #[test]
     fn test_window_expiration() {
         let strategy = WindowStrategy::Tumbling {
-            duration: Duration::seconds(10),
+            duration: SignedDuration::from_secs(10),
         };
         let mut mgr = WindowManager::new(strategy);
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         mgr.assign(Event::new("a", 0.0, 0.0, ts));
-        mgr.assign(Event::new("b", 0.0, 0.0, ts + Duration::seconds(15)));
+        mgr.assign(Event::new(
+            "b",
+            0.0,
+            0.0,
+            ts + SignedDuration::from_secs(15),
+        ));
 
-        let watermark = ts + Duration::seconds(12);
+        let watermark = ts + SignedDuration::from_secs(12);
         let expired = mgr.expire(&watermark);
 
         assert_eq!(expired.len(), 1);

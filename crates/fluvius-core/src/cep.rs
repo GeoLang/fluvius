@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::event::{Event, OutputEvent};
 use crate::operator::StatefulOperator;
@@ -33,7 +33,8 @@ struct MatchState {
     /// Index of next step to match.
     current_step: usize,
     /// Timestamp when first step matched.
-    started_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    started_at: Timestamp,
     /// Matched events so far.
     matched_events: Vec<Event>,
 }
@@ -73,10 +74,8 @@ impl CepEngine {
             });
 
             // Check timeout — reset if expired
-            let elapsed = event
-                .timestamp
-                .signed_duration_since(match_state.started_at);
-            if elapsed.num_milliseconds() > pattern.within.as_millis() as i64
+            let elapsed = event.timestamp.duration_since(match_state.started_at);
+            if elapsed.as_millis() > pattern.within.as_millis() as i128
                 && match_state.current_step > 0
             {
                 // Reset
@@ -123,8 +122,8 @@ impl CepEngine {
                         "entity_id": event.entity_id,
                         "steps_matched": matched.len(),
                         "duration_ms": event.timestamp
-                            .signed_duration_since(matched[0].timestamp)
-                            .num_milliseconds(),
+                            .duration_since(matched[0].timestamp)
+                            .as_millis(),
                     }),
                 });
 
@@ -176,7 +175,7 @@ impl StatefulOperator for CepEngine {
 mod tests {
     use super::*;
     use crate::event::Event;
-    use chrono::TimeDelta;
+    use jiff::SignedDuration;
 
     #[test]
     fn test_simple_sequence_pattern() {
@@ -199,7 +198,7 @@ mod tests {
             within: Duration::from_secs(60),
         });
 
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Stopped event
         let mut e1 = Event::new("v1", 0.0, 0.0, now);
@@ -208,7 +207,7 @@ mod tests {
         assert!(results.is_empty());
 
         // Moving event
-        let mut e2 = Event::new("v1", 0.1, 0.0, now + TimeDelta::seconds(10));
+        let mut e2 = Event::new("v1", 0.1, 0.0, now + SignedDuration::from_secs(10));
         e2.speed = Some(10.0);
         let results = engine.process(&e2);
         assert_eq!(results.len(), 1);
@@ -236,7 +235,7 @@ mod tests {
             within: Duration::from_secs(5),
         });
 
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut e1 = Event::now("v1", 0.0, 0.0);
         e1.timestamp = now;
@@ -246,7 +245,7 @@ mod tests {
 
         // Too late — 10 seconds later
         let mut e2 = Event::now("v1", 0.0, 0.0);
-        e2.timestamp = now + TimeDelta::seconds(10);
+        e2.timestamp = now + SignedDuration::from_secs(10);
         e2.properties
             .insert("type_b".to_string(), serde_json::json!(true));
         let results = engine.process(&e2);

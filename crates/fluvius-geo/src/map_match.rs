@@ -221,12 +221,11 @@ mod tests {
 
     #[test]
     fn operator_snaps_and_forwards() {
-        use chrono::Utc;
         use fluvius_core::event::Event;
         use fluvius_core::operator::MapOperator;
 
         let op = MapMatchOperator::new("snap", sample_network());
-        let event = Event::new("v1", 0.2, 0.0001, Utc::now());
+        let event = Event::new("v1", 0.2, 0.0001, jiff::Timestamp::now());
         let out = op.process(&event).expect("match emits");
         assert_eq!(out.payload["segment_id"], "road1");
         assert!((out.source_event.lat).abs() < 1e-6);

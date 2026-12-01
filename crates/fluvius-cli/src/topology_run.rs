@@ -967,7 +967,7 @@ topic = "alerts/geofence"
 
     #[test]
     fn test_trajectory_stage_alerts_on_speed_anomaly() {
-        use chrono::{DateTime, Duration as ChronoDuration};
+        use jiff::{SignedDuration, Timestamp};
 
         let cfg = OperatorConfig::Trajectory {
             name: "tracks".into(),
@@ -978,10 +978,15 @@ topic = "alerts/geofence"
             panic!("expected a stateful trajectory stage");
         };
 
-        let ts = DateTime::from_timestamp(1000, 0).unwrap();
+        let ts = Timestamp::from_second(1000).unwrap();
         assert!(op.process(&Event::new("v1", 0.0, 0.0, ts)).is_empty());
         // 0.1 degrees in one second is far above 50 m/s
-        let out = op.process(&Event::new("v1", 0.1, 0.1, ts + ChronoDuration::seconds(1)));
+        let out = op.process(&Event::new(
+            "v1",
+            0.1,
+            0.1,
+            ts + SignedDuration::from_secs(1),
+        ));
         assert!(out.iter().any(|o| o.payload["alert"] == "speed_anomaly"));
 
         let summary = op.on_window_close();

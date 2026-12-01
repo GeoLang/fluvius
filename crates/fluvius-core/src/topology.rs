@@ -72,14 +72,14 @@ pub struct WatermarkConfig {
 impl WindowConfig {
     pub fn strategy(&self) -> Result<crate::window::WindowStrategy, String> {
         use crate::window::WindowStrategy;
-        use chrono::Duration;
+        use jiff::SignedDuration;
         match self.kind.as_str() {
             "tumbling" => {
                 let secs = self
                     .duration_secs
                     .ok_or("window type tumbling needs duration_secs")?;
                 Ok(WindowStrategy::Tumbling {
-                    duration: Duration::seconds(secs as i64),
+                    duration: SignedDuration::from_secs(secs as i64),
                 })
             }
             "sliding" => {
@@ -90,14 +90,14 @@ impl WindowConfig {
                     .slide_secs
                     .ok_or("window type sliding needs slide_secs")?;
                 Ok(WindowStrategy::Sliding {
-                    size: Duration::seconds(size as i64),
-                    slide: Duration::seconds(slide as i64),
+                    size: SignedDuration::from_secs(size as i64),
+                    slide: SignedDuration::from_secs(slide as i64),
                 })
             }
             "session" => {
                 let gap = self.gap_secs.ok_or("window type session needs gap_secs")?;
                 Ok(WindowStrategy::Session {
-                    gap: Duration::seconds(gap as i64),
+                    gap: SignedDuration::from_secs(gap as i64),
                 })
             }
             "count" => {

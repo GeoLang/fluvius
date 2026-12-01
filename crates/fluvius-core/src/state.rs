@@ -14,7 +14,8 @@ pub struct StateStore {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateEntry {
     pub value: serde_json::Value,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::timestamp_text")]
+    pub updated_at: jiff::Timestamp,
 }
 
 impl StateStore {
@@ -35,7 +36,7 @@ impl StateStore {
             key.into(),
             StateEntry {
                 value,
-                updated_at: chrono::Utc::now(),
+                updated_at: jiff::Timestamp::now(),
             },
         );
     }

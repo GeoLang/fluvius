@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use chrono::{Duration, Utc};
 use fluvius_cli::topology_run;
 use fluvius_core::event::Event;
 use fluvius_core::topology::parse_topology;
+use jiff::{SignedDuration, Timestamp};
 
 /// Run a topology over the file connector, checkpointing into `checkpoint_dir`, and
 /// hand back the outputs it emitted.
@@ -72,7 +72,7 @@ zones = [{ name = "depot", center = [10.0, 20.0], radius = 0.01 }]
 #[tokio::test]
 async fn a_second_run_resumes_the_geofence_state_of_the_first() {
     let checkpoints = tempfile::tempdir().unwrap();
-    let start = Utc::now();
+    let start = Timestamp::now();
 
     let first = run_checkpointed(
         GEOFENCE,
@@ -90,7 +90,10 @@ async fn a_second_run_resumes_the_geofence_state_of_the_first() {
     let second = run_checkpointed(
         GEOFENCE,
         checkpoints.path(),
-        &[Event::new("truck-1", 11.0, 21.0, start + Duration::seconds(60)).with_speed(10.0)],
+        &[
+            Event::new("truck-1", 11.0, 21.0, start + SignedDuration::from_secs(60))
+                .with_speed(10.0),
+        ],
     )
     .await;
     let transitions: Vec<&str> = second
@@ -109,7 +112,7 @@ async fn a_second_run_resumes_the_geofence_state_of_the_first() {
 #[tokio::test]
 async fn a_second_run_with_an_empty_checkpoint_dir_starts_clean() {
     let checkpoints = tempfile::tempdir().unwrap();
-    let start = Utc::now();
+    let start = Timestamp::now();
 
     let outputs = run_checkpointed(
         GEOFENCE,
@@ -132,7 +135,7 @@ radius_m = 200.0
 "#;
 
     let checkpoints = tempfile::tempdir().unwrap();
-    let start = Utc::now();
+    let start = Timestamp::now();
 
     let first = run_checkpointed(
         PROXIMITY,
@@ -146,7 +149,13 @@ radius_m = 200.0
     let second = run_checkpointed(
         PROXIMITY,
         checkpoints.path(),
-        &[Event::new("van-2", 10.0005, 20.0, start + Duration::seconds(60)).with_speed(5.0)],
+        &[Event::new(
+            "van-2",
+            10.0005,
+            20.0,
+            start + SignedDuration::from_secs(60),
+        )
+        .with_speed(5.0)],
     )
     .await;
     assert_eq!(second.len(), 1, "{second:#?}");
@@ -158,13 +167,16 @@ radius_m = 200.0
 #[tokio::test]
 async fn checkpoints_are_pruned_to_the_retained_count() {
     let checkpoints = tempfile::tempdir().unwrap();
-    let start = Utc::now();
+    let start = Timestamp::now();
 
     for i in 0..5 {
         run_checkpointed(
             GEOFENCE,
             checkpoints.path(),
-            &[Event::new("truck-1", 10.0, 20.0, start + Duration::seconds(i)).with_speed(10.0)],
+            &[
+                Event::new("truck-1", 10.0, 20.0, start + SignedDuration::from_secs(i))
+                    .with_speed(10.0),
+            ],
         )
         .await;
     }

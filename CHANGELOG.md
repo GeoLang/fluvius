@@ -44,6 +44,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- 2026-12-01: jiff 1.0.3 replaces chrono, which cargo-deny flags with RUSTSEC-2026-0543.
+  Event times are `jiff::Timestamp` and window durations `jiff::SignedDuration`. Event,
+  checkpoint and snapshot JSON keep the same timestamp text, and the CLI alert lines keep
+  the `2026-09-23 00:00:00 UTC` form. `WindowStrategy` no longer derives `Serialize` and
+  `Deserialize`, since nothing serialized it.
 - 2026-11-04: CI and the release workflow call the reusable workflows in
   `GeoLang/.github`. The `fluvius-<target>.tar.gz` archives are unchanged.
 - 2026-08-21: proximity looks up neighbours in the R-tree spatial index over a
