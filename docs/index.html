@@ -179,7 +179,7 @@
   </div>
   <div class="card">
     <h3>MQTT Connector</h3>
-    <p>Needs <code>--features mqtt</code>.</p>
+    <p>Enable <code>--features mqtt</code> for plain TCP MQTT brokers such as <code>mqtt://localhost:1883</code>. The <code>tls</code> feature enables TLS on WebSocket feeds.</p>
     <ul>
       <li>Subscriber source</li>
       <li>Publisher sink</li>
@@ -224,8 +224,15 @@
 <section>
   <h2>Quick Start</h2>
   <div class="arch">
+    <p>Send one reading outside the warehouse geofence and one inside. The command prints an enter event.</p>
     <pre>
 cargo install --path crates/fluvius-cli
+cat &gt; events.jsonl &lt;&lt;'EOF'
+{"id":"e1","timestamp":"2026-01-01T12:00:00Z","entity_id":"truck-1","lon":9.9,"lat":20.2}
+{"id":"e2","timestamp":"2026-01-01T12:01:00Z","entity_id":"truck-1","lon":10.2,"lat":20.2}
+EOF
+fluvius geofence --input events.jsonl --bounds "10.0,20.0,10.5,20.5" --zone-name warehouse
+
 # Kafka, MQTT and wss:// feeds need their features, a default build
 # rejects such a topology at startup
 cargo install --path crates/fluvius-cli --features kafka,mqtt,tls

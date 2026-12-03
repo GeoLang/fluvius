@@ -32,7 +32,7 @@ It runs as one `fluvius` binary, with no JVM.
 - **File**: JSON lines in, JSON lines appended out.
 - **Stdout**: sink only, one JSON line per output.
 - **Kafka** (rdkafka): consumer source and producer sink over JSON events. `group_id` defaults to `fluvius`. Needs `--features kafka`, which builds a vendored librdkafka with cmake and a C compiler.
-- **MQTT** (rumqttc): subscriber source and publisher sink over JSON events. Needs `--features mqtt`. A topology sets `username`, `qos` (0, 1 or 2) and `client_id` alongside `broker_url` and `topic`, and names the environment variable holding the password in `password_env`. A run stops at startup if that variable is unset.
+- **MQTT** (rumqttc): subscriber source and publisher sink for JSON events over plain TCP. Enable `--features mqtt` and use a `broker_url` such as `mqtt://localhost:1883`. The `tls` feature is for WebSocket feeds. A topology can set `username`, `qos` (0, 1 or 2), `client_id`, and `password_env`. If `password_env` names an unset variable, startup fails.
 
 A default build rejects a topology that uses Kafka, MQTT or a `wss://` feed at startup and names the missing feature.
 
@@ -44,18 +44,24 @@ A default build rejects a topology that uses Kafka, MQTT or a `wss://` feed at s
 
 ## Quick Start
 
+Send two GPS readings for the same truck, one outside the warehouse geofence
+and one inside. The output includes an enter event.
+
 ```bash
 cargo install --path crates/fluvius-cli
+cat > events.jsonl <<'EOF'
+{"id":"e1","timestamp":"2026-01-01T12:00:00Z","entity_id":"truck-1","lon":9.9,"lat":20.2}
+{"id":"e2","timestamp":"2026-01-01T12:01:00Z","entity_id":"truck-1","lon":10.2,"lat":20.2}
+EOF
+fluvius geofence --input events.jsonl --bounds "10.0,20.0,10.5,20.5" --zone-name warehouse
+```
+
+For a [topology file](#topology), use `fluvius run --topology pipeline.toml`.
+Enable connector features when the topology needs them:
+
+```bash
 # with Kafka, MQTT and wss:// feeds
 cargo install --path crates/fluvius-cli --features kafka,mqtt,tls
-
-fluvius run --topology pipeline.toml
-
-fluvius geofence --input events.jsonl --bounds "10.0,20.0,10.5,20.5" --zone-name warehouse
-fluvius proximity --input events.jsonl --threshold 100.0
-fluvius trajectory --input events.jsonl --max-speed 50.0
-
-fluvius serve --topology pipeline.toml --source-bind 127.0.0.1:9001 --sink-bind 127.0.0.1:9002
 ```
 
 Tagged releases ship prebuilt binaries for Linux and macOS on x86_64 and aarch64, built with default features only.
