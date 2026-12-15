@@ -1,208 +1,187 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fluvius: Geospatial Stream Processing in Rust</title>
-<style>
-  :root { --accent: #0ea5e9; --bg: #0f172a; --surface: #1e293b; --text: #e2e8f0; --muted: #94a3b8; }
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--bg); color: var(--text); line-height: 1.6; }
-  .container { max-width: 1100px; margin: 0 auto; padding: 2rem; }
-  header { text-align: center; padding: 4rem 0 3rem; }
-  header h1 { font-size: 3.5rem; font-weight: 800; background: linear-gradient(135deg, var(--accent), #a78bfa); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-  header p { font-size: 1.25rem; color: var(--muted); margin-top: 0.5rem; }
-  .badges { display: flex; gap: 0.5rem; justify-content: center; margin-top: 1.5rem; flex-wrap: wrap; }
-  .badge { background: var(--surface); border: 1px solid #334155; border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.8rem; color: var(--muted); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.5rem; margin-top: 3rem; }
-  .card { background: var(--surface); border: 1px solid #334155; border-radius: 12px; padding: 1.5rem; transition: border-color 0.2s; }
-  .card:hover { border-color: var(--accent); }
-  .card h3 { color: var(--accent); font-size: 1.1rem; margin-bottom: 0.5rem; }
-  .card p { color: var(--muted); font-size: 0.9rem; }
-  .card ul { list-style: none; margin-top: 0.75rem; }
-  .card ul li { color: var(--muted); font-size: 0.85rem; padding: 0.2rem 0; }
-  .card ul li::before { content: "→ "; color: var(--accent); }
-  section { margin-top: 3rem; }
-  section h2 { font-size: 1.8rem; margin-bottom: 1rem; }
-  .arch { background: var(--surface); border: 1px solid #334155; border-radius: 12px; padding: 2rem; margin-top: 1rem; }
-  .arch pre { color: var(--muted); font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; overflow-x: auto; }
-  .cta { text-align: center; margin-top: 3rem; padding: 2rem; }
-  .cta a { display: inline-block; background: var(--accent); color: #fff; text-decoration: none; padding: 0.75rem 2rem; border-radius: 8px; font-weight: 600; margin: 0 0.5rem; transition: opacity 0.2s; }
-  .cta a:hover { opacity: 0.85; }
-  footer { text-align: center; padding: 2rem; color: var(--muted); font-size: 0.8rem; border-top: 1px solid #334155; margin-top: 3rem; }
-  code { background: #334155; padding: 0.15rem 0.4rem; border-radius: 4px; font-size: 0.85rem; }
-  .compare { margin-top: 2rem; }
-  .compare table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  .compare th, .compare td { padding: 0.6rem 1rem; text-align: left; border-bottom: 1px solid #334155; }
-  .compare th { color: var(--accent); }
-  .compare td:first-child { font-weight: 600; }
-  .yes { color: #4ade80; }
-  .no { color: #f87171; }
-</style>
+<meta name="description" content="A stream processor for GPS tracks, sensor readings, and vehicle telemetry, with pipelines declared in TOML.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 </head>
 <body>
-<div class="container">
-<header>
-  <h1>Fluvius</h1>
-  <p>A stream processor for GPS tracks, sensor readings and vehicle telemetry. One binary, no JVM, pipelines declared in TOML.</p>
-  <div class="badges">
-    <span class="badge">Rust</span>
-    <span class="badge">Tokio async</span>
-    <span class="badge">AGPL-3.0</span>
-    <span class="badge">4 crates</span>
-    <span class="badge">Linux / macOS / Windows</span>
-  </div>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">Fluvius</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#architecture">Architecture</a>
+            <a href="#quickstart">Quick start</a>
+            <a class="nav-source" href="https://github.com/GeoLang/fluvius">GitHub</a>
+        </div>
+    </nav>
 </header>
 
-<div class="grid">
-  <div class="card">
-    <h3>R-tree Spatial Index</h3>
-    <p>Entity positions kept current from the event stream. The proximity operator is the only caller.</p>
-    <ul>
-      <li>Bounding box search, the only query the index exposes</li>
-      <li>Shared behind a read-write lock</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Complex Event Processing</h3>
-    <p>Detect temporal and spatial patterns in event streams.</p>
-    <ul>
-      <li>Multi-step pattern sequences</li>
-      <li>Optional <code>near = [lon, lat, radius_deg]</code> per step</li>
-      <li>The whole sequence must finish within <code>within_secs</code></li>
-      <li>Matched per entity</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Windowing Engine</h3>
-    <p>Event-time windows. A closing window only flushes the stateful operators. The pipeline discards what the window accumulated, so a window is not an aggregation unit.</p>
-    <ul>
-      <li>Tumbling, <code>duration_secs</code></li>
-      <li>Sliding, <code>duration_secs</code> and <code>slide_secs</code></li>
-      <li>Session, <code>gap_secs</code></li>
-      <li>Count, <code>count</code>, closing when full</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Watermarks &amp; Late Events</h3>
-    <p>Out-of-order events within <code>max_lateness_secs</code> are kept. Only applies with a window set.</p>
-    <ul>
-      <li>The watermark trails the newest event time by <code>max_lateness_secs</code></li>
-      <li>An event before the watermark is dropped</li>
-      <li>Dropped events count in <code>fluvius_events_late_total</code></li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Geofence Operator</h3>
-    <p>Enter and exit events per entity and zone.</p>
-    <ul>
-      <li>Several zones per operator</li>
-      <li>A point on the edge counts as outside</li>
-      <li>Arbitrary polygon shapes from the library API. A topology zone is a centre plus radius turned into a 64-segment circle, and the geofence subcommand takes a bounding box</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Proximity Alerts</h3>
-    <p>An alert when two entities come within <code>radius_m</code> metres.</p>
-    <ul>
-      <li>Haversine distance</li>
-      <li>Candidates found through the R-tree</li>
-      <li>Keeps the last known position of each entity</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Trajectory Analysis</h3>
-    <p>Analyze movement patterns of tracked entities.</p>
-    <ul>
-      <li>Speed anomaly above <code>max_speed_mps</code></li>
-      <li>Stop alert after 30 s at or below 1 m/s</li>
-      <li>3-point smoothed position</li>
-      <li>Per-entity distance and average speed when a window closes or the stream ends</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Spatial Aggregation</h3>
-    <p>Per-cell aggregates over a fixed lon/lat grid.</p>
-    <ul>
-      <li>Cell size in degrees</li>
-      <li>Count, sum, mean, max or min, over event <code>speed</code> in a topology</li>
-      <li>Unique entity count per cell</li>
-      <li>A cell emits and resets at <code>threshold</code> events</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Map Matching</h3>
-    <p>Snap GPS points to a road network.</p>
-    <ul>
-      <li>Nearest road within <code>max_distance_m</code>, roads given in the topology</li>
-      <li>Confidence falls to 0 at <code>max_distance_m</code></li>
-      <li>An event with no road in range is marked <code>unmatched</code></li>
-      <li>Trajectory matching (library only). The operator matches each event on its own, with no sequence logic</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Checkpointing</h3>
-    <p>State snapshots for crash recovery. <code>[pipeline.checkpoint]</code> restores every operator at startup and snapshots them on an interval and when the run ends.</p>
-    <ul>
-      <li>Keyed by operator name</li>
-      <li>Snapshots past <code>max_retained</code> are deleted</li>
-      <li>JSON-serialized snapshots</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Replay Mode</h3>
-    <p><code>[pipeline.replay]</code> replaces the source with a recorded file.</p>
-    <ul>
-      <li>Paced by the recorded event timestamps</li>
-      <li><code>speed</code> is any positive multiplier, 1.0 by default</li>
-      <li><code>inf</code> replays as fast as the pipeline accepts events</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Prometheus Metrics</h3>
-    <p>Counters in exposition format, served over HTTP for the life of a run when the topology has a <code>[pipeline.metrics]</code> section, on <code>127.0.0.1:9090</code> by default.</p>
-    <ul>
-      <li>Events received/emitted/filtered/late</li>
-      <li>Average operator time per event</li>
-            <li>Scraped from the configured path, <code>/metrics</code> by default</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Kafka Connector</h3>
-    <p>Needs <code>--features kafka</code>.</p>
-    <ul>
-      <li>Consumer source (subscribe)</li>
-      <li>Producer sink (publish)</li>
-      <li><code>group_id</code>, <code>fluvius</code> by default</li>
-      <li>rdkafka with a vendored librdkafka, built with cmake and a C compiler</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>MQTT Connector</h3>
-    <p>Enable <code>--features mqtt</code> for plain TCP MQTT brokers such as <code>mqtt://localhost:1883</code>. The <code>tls</code> feature enables TLS on WebSocket feeds.</p>
-    <ul>
-      <li>Subscriber source</li>
-      <li>Publisher sink</li>
-      <li>QoS 0/1/2, client id and authentication from the topology. The password is read from the environment variable named by <code>password_env</code>, never written in the file</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>Topology DSL (TOML)</h3>
-    <p>Declare pipelines without writing code.</p>
-    <ul>
-      <li>Sources: WebSocket (a <code>ws://</code> or <code>wss://</code> url is a remote feed to connect to, a bare <code>host:port</code> binds a listener), File, Kafka, MQTT</li>
-      <li>Sinks: WebSocket, File, Kafka, MQTT, stdout</li>
-      <li>Operators: filter, geofence, proximity, trajectory, rate_limit, spatial_agg, CEP, map_match</li>
-      <li>A filter condition, and a CEP pattern step condition, is a single comparison on <code>speed</code> or on <code>entity_id</code></li>
-      <li>Replay configuration replaces the source. A metrics section serves the counters over HTTP, a checkpoint section makes the run resumable</li>
-    </ul>
-  </div>
-</div>
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>Fluvius</span></h1>
+        <p class="hero-sub">A stream processor for GPS tracks, sensor readings, and vehicle telemetry, with pipelines declared in TOML.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#quickstart">Quick start</a>
+            <a class="btn" href="./api/">Rust docs</a>
+        </div>
+    </div>
+</section>
 
-<section>
-  <h2>Architecture</h2>
-  <div class="arch">
-    <pre>
+<section id="features"><div class="container"><h2>Stream processing</h2><div class="grid">
+<div class="card">
+<h3>R-tree Spatial Index</h3>
+<p>Entity positions kept current from the event stream. The proximity operator is the only caller.</p>
+<ul>
+<li>Bounding box search, the only query the index exposes</li>
+<li>Shared behind a read-write lock</li>
+</ul>
+</div>
+<div class="card">
+<h3>Complex Event Processing</h3>
+<p>Detect temporal and spatial patterns in event streams.</p>
+<ul>
+<li>Multi-step pattern sequences</li>
+<li>Optional <code>near = [lon, lat, radius_deg]</code> per step</li>
+<li>The whole sequence must finish within <code>within_secs</code></li>
+<li>Matched per entity</li>
+</ul>
+</div>
+<div class="card">
+<h3>Windowing Engine</h3>
+<p>Event-time windows. A closing window only flushes the stateful operators. The pipeline discards what the window accumulated, so a window is not an aggregation unit.</p>
+<ul>
+<li>Tumbling, <code>duration_secs</code></li>
+<li>Sliding, <code>duration_secs</code> and <code>slide_secs</code></li>
+<li>Session, <code>gap_secs</code></li>
+<li>Count, <code>count</code>, closing when full</li>
+</ul>
+</div>
+<div class="card">
+<h3>Watermarks &amp; Late Events</h3>
+<p>Out-of-order events within <code>max_lateness_secs</code> are kept. Only applies with a window set.</p>
+<ul>
+<li>The watermark trails the newest event time by <code>max_lateness_secs</code></li>
+<li>An event before the watermark is dropped</li>
+<li>Dropped events count in <code>fluvius_events_late_total</code></li>
+</ul>
+</div>
+<div class="card">
+<h3>Geofence Operator</h3>
+<p>Enter and exit events per entity and zone.</p>
+<ul>
+<li>Several zones per operator</li>
+<li>A point on the edge counts as outside</li>
+<li>Arbitrary polygon shapes from the library API. A topology zone is a centre plus radius turned into a 64-segment circle, and the geofence subcommand takes a bounding box</li>
+</ul>
+</div>
+<div class="card">
+<h3>Proximity Alerts</h3>
+<p>An alert when two entities come within <code>radius_m</code> metres.</p>
+<ul>
+<li>Haversine distance</li>
+<li>Candidates found through the R-tree</li>
+<li>Keeps the last known position of each entity</li>
+</ul>
+</div>
+<div class="card">
+<h3>Trajectory Analysis</h3>
+<p>Analyze movement patterns of tracked entities.</p>
+<ul>
+<li>Speed anomaly above <code>max_speed_mps</code></li>
+<li>Stop alert after 30 s at or below 1 m/s</li>
+<li>3-point smoothed position</li>
+<li>Per-entity distance and average speed when a window closes or the stream ends</li>
+</ul>
+</div>
+<div class="card">
+<h3>Spatial Aggregation</h3>
+<p>Per-cell aggregates over a fixed lon/lat grid.</p>
+<ul>
+<li>Cell size in degrees</li>
+<li>Count, sum, mean, max or min, over event <code>speed</code> in a topology</li>
+<li>Unique entity count per cell</li>
+<li>A cell emits and resets at <code>threshold</code> events</li>
+</ul>
+</div>
+<div class="card">
+<h3>Map Matching</h3>
+<p>Snap GPS points to a road network.</p>
+<ul>
+<li>Nearest road within <code>max_distance_m</code>, roads given in the topology</li>
+<li>Confidence falls to 0 at <code>max_distance_m</code></li>
+<li>An event with no road in range is marked <code>unmatched</code></li>
+<li>Trajectory matching (library only). The operator matches each event on its own, with no sequence logic</li>
+</ul>
+</div>
+<div class="card">
+<h3>Checkpointing</h3>
+<p>State snapshots for crash recovery. <code>[pipeline.checkpoint]</code> restores every operator at startup and snapshots them on an interval and when the run ends.</p>
+<ul>
+<li>Keyed by operator name</li>
+<li>Snapshots past <code>max_retained</code> are deleted</li>
+<li>JSON-serialized snapshots</li>
+</ul>
+</div>
+<div class="card">
+<h3>Replay Mode</h3>
+<p><code>[pipeline.replay]</code> replaces the source with a recorded file.</p>
+<ul>
+<li>Paced by the recorded event timestamps</li>
+<li><code>speed</code> is any positive multiplier, 1.0 by default</li>
+<li><code>inf</code> replays as fast as the pipeline accepts events</li>
+</ul>
+</div>
+<div class="card">
+<h3>Prometheus Metrics</h3>
+<p>Counters in exposition format, served over HTTP for the life of a run when the topology has a <code>[pipeline.metrics]</code> section, on <code>127.0.0.1:9090</code> by default.</p>
+<ul>
+<li>Events received/emitted/filtered/late</li>
+<li>Average operator time per event</li>
+<li>Scraped from the configured path, <code>/metrics</code> by default</li>
+</ul>
+</div>
+<div class="card">
+<h3>Kafka Connector</h3>
+<p>Needs <code>--features kafka</code>.</p>
+<ul>
+<li>Consumer source (subscribe)</li>
+<li>Producer sink (publish)</li>
+<li><code>group_id</code>, <code>fluvius</code> by default</li>
+<li>rdkafka with a vendored librdkafka, built with cmake and a C compiler</li>
+</ul>
+</div>
+<div class="card">
+<h3>MQTT Connector</h3>
+<p>Enable <code>--features mqtt</code> for plain TCP MQTT brokers such as <code>mqtt://localhost:1883</code>. The <code>tls</code> feature enables TLS on WebSocket feeds.</p>
+<ul>
+<li>Subscriber source</li>
+<li>Publisher sink</li>
+<li>QoS 0/1/2, client id and authentication from the topology. The password is read from the environment variable named by <code>password_env</code>, never written in the file</li>
+</ul>
+</div>
+<div class="card">
+<h3>Topology DSL (TOML)</h3>
+<p>Declare pipelines without writing code.</p>
+<ul>
+<li>Sources: WebSocket (a <code>ws://</code> or <code>wss://</code> url is a remote feed to connect to, a bare <code>host:port</code> binds a listener), File, Kafka, MQTT</li>
+<li>Sinks: WebSocket, File, Kafka, MQTT, stdout</li>
+<li>Operators: filter, geofence, proximity, trajectory, rate_limit, spatial_agg, CEP, map_match</li>
+<li>A filter condition, and a CEP pattern step condition, is a single comparison on <code>speed</code> or on <code>entity_id</code></li>
+<li>Replay configuration replaces the source. A metrics section serves the counters over HTTP, a checkpoint section makes the run resumable</li>
+</ul>
+</div>
+</div></div></section>
+
+<section id="architecture"><div class="container">
+<h2>Architecture</h2>
+<div class="arch">
+<pre>
 ┌─────────────────────────────────────────────────────────────────┐
 │                         fluvius-cli                              │
 │  Commands: run │ serve │ geofence │ proximity │ trajectory      │
@@ -218,14 +197,14 @@
 │  Topology DSL                                                   │
 └─────────────────────────────────────────────────────────────────┘
     </pre>
-  </div>
-</section>
+</div>
+</div></section>
 
-<section>
-  <h2>Quick Start</h2>
-  <div class="arch">
-    <p>Send one reading outside the warehouse geofence and one inside. The command prints an enter event.</p>
-    <pre>
+<section id="quickstart"><div class="container">
+<h2>Quick Start</h2>
+<div class="arch">
+<p>Send one reading outside the warehouse geofence and one inside. The command prints an enter event.</p>
+<pre>
 cargo install --path crates/fluvius-cli
 cat &gt; events.jsonl &lt;&lt;'EOF'
 {"id":"e1","timestamp":"2026-01-01T12:00:00Z","entity_id":"truck-1","lon":9.9,"lat":20.2}
@@ -253,13 +232,13 @@ fluvius serve --topology pipeline.toml --source-bind 127.0.0.1:9001 --sink-bind 
 # one input event per line
 {"id":"e1","timestamp":"2026-01-01T12:00:00Z","entity_id":"truck-1","lon":10.0,"lat":20.0,"speed":12.5,"properties":{}}
     </pre>
-  </div>
-</section>
+</div>
+</div></section>
 
-<section>
-  <h2>Example Topology</h2>
-  <div class="arch">
-    <pre>
+<section><div class="container">
+<h2>Example Topology</h2>
+<div class="arch">
+<pre>
 [pipeline]
 name = "fleet-monitoring"
 
@@ -295,18 +274,24 @@ type = "rate_limit"
 name = "cap"
 max_per_second = 50.0
     </pre>
-  </div>
-</section>
-
+</div>
 <div class="cta">
-  <a href="https://github.com/GeoLang/fluvius">View on GitHub</a>
-  <a href="./api/">API docs</a>
-</div>
+<a href="https://github.com/GeoLang/fluvius">View on GitHub</a>
+<a href="./api/">API docs</a>
+</div></div></section>
+</main>
 
-<footer>
-  <p>Part of the <strong>GeoLang</strong> geospatial platform.</p>
-  <p>&copy; 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
+<p>Part of the <strong>GeoLang</strong> geospatial platform.</p>
+<p>© 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/fluvius/blob/master/LICENSE">License</a>
+        </div>
+    </div>
 </footer>
-</div>
 </body>
 </html>
