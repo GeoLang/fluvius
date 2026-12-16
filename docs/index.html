@@ -180,24 +180,20 @@
 
 <section id="architecture"><div class="container">
 <h2>Architecture</h2>
-<div class="arch">
-<pre>
-┌─────────────────────────────────────────────────────────────────┐
-│                         fluvius-cli                              │
-│  Commands: run │ serve │ geofence │ proximity │ trajectory      │
-├─────────────────────────────────────────────────────────────────┤
-│       fluvius-geo              │      fluvius-connectors         │
-│  Geofence │ Proximity         │  WebSocket │ File               │
-│  Trajectory │ Spatial Agg     │  Kafka │ MQTT                   │
-│  Map Matching                 │                                 │
-├─────────────────────────────────────────────────────────────────┤
-│                        fluvius-core                              │
-│  Pipeline │ Operators │ Windows │ Watermarks │ State            │
-│  CEP │ Spatial Index │ Checkpoint │ Metrics │ Replay            │
-│  Topology DSL                                                   │
-└─────────────────────────────────────────────────────────────────┘
-    </pre>
-</div>
+<pre class="text-diagram" tabindex="0" role="region" aria-label="Fluvius architecture diagram"><code>+-----------------------------------------------------------------------+
+|                              fluvius-cli                              |
+|       Commands: run | serve | geofence | proximity | trajectory       |
++-----------------------------------+-----------------------------------+
+| fluvius-geo                       | fluvius-connectors                |
+| Geofence | Proximity              | WebSocket | File                  |
+| Trajectory | Spatial aggregation  | Kafka | MQTT                      |
+| Map matching                      |                                   |
++-----------------------------------+-----------------------------------+
+|                              fluvius-core                             |
+|          Pipeline | Operators | Windows | Watermarks | State          |
+|          CEP | Spatial index | Checkpoint | Metrics | Replay          |
+|                              Topology DSL                             |
++-----------------------------------------------------------------------+</code></pre>
 </div></section>
 
 <section id="quickstart"><div class="container">
