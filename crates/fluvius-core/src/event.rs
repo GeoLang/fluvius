@@ -27,6 +27,14 @@ pub struct Event {
     /// Additional properties.
     #[serde(default)]
     pub properties: HashMap<String, serde_json::Value>,
+    #[serde(skip)]
+    pub kafka_offset: Option<KafkaOffset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KafkaOffset {
+    pub partition: i32,
+    pub offset: i64,
 }
 
 impl Event {
@@ -42,6 +50,7 @@ impl Event {
             heading: None,
             speed: None,
             properties: HashMap::new(),
+            kafka_offset: None,
         }
     }
 

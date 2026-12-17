@@ -24,6 +24,7 @@ struct MetricsInner {
     events_emitted: AtomicU64,
     events_filtered: AtomicU64,
     events_late: AtomicU64,
+    events_future: AtomicU64,
     processing_time_us: AtomicU64,
     processing_count: AtomicU64,
 }
@@ -36,6 +37,7 @@ impl Metrics {
                 events_emitted: AtomicU64::new(0),
                 events_filtered: AtomicU64::new(0),
                 events_late: AtomicU64::new(0),
+                events_future: AtomicU64::new(0),
                 processing_time_us: AtomicU64::new(0),
                 processing_count: AtomicU64::new(0),
             }),
@@ -56,6 +58,10 @@ impl Metrics {
 
     pub fn inc_late(&self) {
         self.inner.events_late.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_future(&self) {
+        self.inner.events_future.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_processing_time(&self, microseconds: u64) {
@@ -79,6 +85,10 @@ impl Metrics {
 
     pub fn events_late(&self) -> u64 {
         self.inner.events_late.load(Ordering::Relaxed)
+    }
+
+    pub fn events_future(&self) -> u64 {
+        self.inner.events_future.load(Ordering::Relaxed)
     }
 
     pub fn avg_processing_time_us(&self) -> f64 {
@@ -129,6 +139,15 @@ impl Metrics {
         ));
 
         out.push_str(&format!(
+            "# HELP {prefix}_events_future_total Total events dropped for a timestamp ahead of the clock\n"
+        ));
+        out.push_str(&format!("# TYPE {prefix}_events_future_total counter\n"));
+        out.push_str(&format!(
+            "{prefix}_events_future_total {}\n",
+            self.events_future()
+        ));
+
+        out.push_str(&format!(
             "# HELP {prefix}_processing_time_avg_us Average processing time in microseconds\n"
         ));
         out.push_str(&format!("# TYPE {prefix}_processing_time_avg_us gauge\n"));
@@ -146,6 +165,7 @@ impl Metrics {
         self.inner.events_emitted.store(0, Ordering::Relaxed);
         self.inner.events_filtered.store(0, Ordering::Relaxed);
         self.inner.events_late.store(0, Ordering::Relaxed);
+        self.inner.events_future.store(0, Ordering::Relaxed);
         self.inner.processing_time_us.store(0, Ordering::Relaxed);
         self.inner.processing_count.store(0, Ordering::Relaxed);
     }

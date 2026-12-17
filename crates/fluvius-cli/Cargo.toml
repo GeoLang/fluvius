@@ -25,9 +25,9 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 geo = "0.33"
 serde_json = "1"
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
 tokio-tungstenite = "0.26"
 futures = "0.3"
-jiff = { version = "1.0.3", default-features = false, features = ["std"] }

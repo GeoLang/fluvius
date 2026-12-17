@@ -63,13 +63,21 @@ pub enum AggregateFunction {
 }
 
 /// A cell's accumulated state.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CellState {
+    count: u64,
+    values: Option<CellValues>,
+    entities: Vec<String>,
+    last_event: Event,
+}
+
+/// Summary of the events in a cell that have a value.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct CellValues {
     count: u64,
     sum: f64,
     max: f64,
     min: f64,
-    entities: Vec<String>,
 }
 
 /// Spatial aggregation operator that accumulates events into grid cells.
@@ -80,7 +88,8 @@ pub struct SpatialAggregator {
     /// The property to aggregate (if applicable). For Count, this is ignored.
     value_field: Option<String>,
     cells: HashMap<CellId, CellState>,
-    /// Emit threshold — emit output when a cell reaches this count.
+    /// Emit output when a cell reaches this count. Cells below it are
+    /// emitted when the window closes.
     emit_threshold: u64,
 }
 
@@ -105,7 +114,16 @@ impl SpatialAggregator {
     /// Process an event, potentially emitting an aggregation output.
     pub fn process(&mut self, event: &Event) -> Option<OutputEvent> {
         let cell = self.grid.cell_for(event.lon, event.lat);
-        let state = self.cells.entry(cell.clone()).or_default();
+        let state = self
+            .cells
+            .entry(cell.clone())
+            .and_modify(|state| state.last_event = event.clone())
+            .or_insert_with(|| CellState {
+                count: 0,
+                values: None,
+                entities: Vec::new(),
+                last_event: event.clone(),
+            });
 
         state.count += 1;
         if !state.entities.contains(&event.entity_id) {
@@ -121,45 +139,50 @@ impl SpatialAggregator {
             .or(event.speed);
 
         if let Some(val) = value {
-            state.sum += val;
-            if state.count == 1 {
-                state.max = val;
-                state.min = val;
-            } else {
-                state.max = state.max.max(val);
-                state.min = state.min.min(val);
-            }
+            state.values = Some(match state.values {
+                Some(values) => CellValues {
+                    count: values.count + 1,
+                    sum: values.sum + val,
+                    max: values.max.max(val),
+                    min: values.min.min(val),
+                },
+                None => CellValues {
+                    count: 1,
+                    sum: val,
+                    max: val,
+                    min: val,
+                },
+            });
         }
 
-        // Check emit threshold
-        if state.count >= self.emit_threshold {
-            let (center_lon, center_lat) = self.grid.cell_center(&cell);
-            let agg_value = match self.function {
-                AggregateFunction::Count => state.count as f64,
-                AggregateFunction::Sum => state.sum,
-                AggregateFunction::Mean => state.sum / state.count as f64,
-                AggregateFunction::Max => state.max,
-                AggregateFunction::Min => state.min,
-            };
+        if state.count < self.emit_threshold {
+            return None;
+        }
+        let full = self.cells.remove(&cell).expect("the cell was just updated");
+        Some(self.output(&cell, full))
+    }
 
-            let output = OutputEvent {
-                source_event: event.clone(),
-                operator: self.name.clone(),
-                payload: serde_json::json!({
-                    "cell": {"col": cell.col, "row": cell.row},
-                    "center": {"lon": center_lon, "lat": center_lat},
-                    "aggregate": format!("{:?}", self.function),
-                    "value": agg_value,
-                    "count": state.count,
-                    "unique_entities": state.entities.len(),
-                }),
-            };
+    fn output(&self, cell: &CellId, state: CellState) -> OutputEvent {
+        let (center_lon, center_lat) = self.grid.cell_center(cell);
+        let value = match self.function {
+            AggregateFunction::Count => Some(state.count as f64),
+            AggregateFunction::Sum => state.values.map(|v| v.sum),
+            AggregateFunction::Mean => state.values.map(|v| v.sum / v.count as f64),
+            AggregateFunction::Max => state.values.map(|v| v.max),
+            AggregateFunction::Min => state.values.map(|v| v.min),
+        };
 
-            // Reset cell
-            self.cells.remove(&cell);
-            Some(output)
-        } else {
-            None
+        OutputEvent {
+            source_event: state.last_event,
+            operator: self.name.clone(),
+            payload: serde_json::json!({
+                "cell": {"col": cell.col, "row": cell.row},
+                "center": {"lon": center_lon, "lat": center_lat},
+                "aggregate": format!("{:?}", self.function),
+                "value": value,
+                "count": state.count,
+                "unique_entities": state.entities.len(),
+            }),
         }
     }
 
@@ -169,11 +192,6 @@ impl SpatialAggregator {
             .iter()
             .map(|(k, v)| (k.clone(), v.count))
             .collect()
-    }
-
-    /// Reset all cells.
-    pub fn reset(&mut self) {
-        self.cells.clear();
     }
 }
 
@@ -186,8 +204,10 @@ impl StatefulOperator for SpatialAggregator {
     }
 
     fn on_window_close(&mut self) -> Vec<OutputEvent> {
-        self.reset();
-        vec![]
+        std::mem::take(&mut self.cells)
+            .into_iter()
+            .map(|(cell, state)| self.output(&cell, state))
+            .collect()
     }
 
     fn name(&self) -> &str {
@@ -284,5 +304,66 @@ mod tests {
         agg.process(&e1);
         let out = agg.process(&e2).unwrap();
         assert_eq!(out.payload["value"], 50.0);
+    }
+
+    fn aggregator(function: AggregateFunction, emit_threshold: u64) -> SpatialAggregator {
+        SpatialAggregator::new(
+            "speed",
+            GridConfig::uniform(1.0),
+            function,
+            None,
+            emit_threshold,
+        )
+    }
+
+    #[test]
+    fn events_without_a_speed_count_but_do_not_change_the_speed_aggregates() {
+        let events = [
+            Event::now("v1", 10.0, 20.0),
+            Event::now("v2", 10.1, 20.1).with_speed(60.0),
+            Event::now("v3", 10.2, 20.2).with_speed(40.0),
+        ];
+        for (function, expected) in [
+            (AggregateFunction::Count, 3.0),
+            (AggregateFunction::Sum, 100.0),
+            (AggregateFunction::Mean, 50.0),
+            (AggregateFunction::Max, 60.0),
+            (AggregateFunction::Min, 40.0),
+        ] {
+            let mut agg = aggregator(function, 3);
+            assert!(agg.process(&events[0]).is_none());
+            assert!(agg.process(&events[1]).is_none());
+            let out = agg.process(&events[2]).unwrap();
+            assert_eq!(out.payload["value"], expected, "{function:?}");
+            assert_eq!(out.payload["count"], 3, "{function:?}");
+        }
+    }
+
+    #[test]
+    fn a_cell_where_no_event_has_a_speed_has_no_mean() {
+        let mut agg = aggregator(AggregateFunction::Mean, 1);
+        let out = agg.process(&Event::now("v1", 10.0, 20.0)).unwrap();
+        assert!(out.payload["value"].is_null());
+        assert_eq!(out.payload["count"], 1);
+    }
+
+    #[test]
+    fn closing_a_window_emits_the_cells_below_the_threshold() {
+        let mut agg = aggregator(AggregateFunction::Max, 10);
+        assert!(
+            agg.process(&Event::now("v1", 10.0, 20.0).with_speed(5.0))
+                .is_none()
+        );
+        assert!(
+            agg.process(&Event::now("v2", 10.0, 20.0).with_speed(9.0))
+                .is_none()
+        );
+
+        let closed = agg.on_window_close();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].payload["value"], 9.0);
+        assert_eq!(closed[0].payload["count"], 2);
+        assert_eq!(closed[0].source_event.entity_id, "v2");
+        assert!(agg.on_window_close().is_empty());
     }
 }

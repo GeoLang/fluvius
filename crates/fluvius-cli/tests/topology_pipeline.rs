@@ -390,9 +390,8 @@ path = "{}"
     assert_eq!(ids, vec!["truck-1", "truck-3"]);
 }
 
-/// A missing input file leaves the run empty rather than panicking.
 #[tokio::test]
-async fn topology_with_an_unreadable_source_produces_no_output() {
+async fn topology_with_an_unreadable_source_fails() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.jsonl");
     let config = parse_topology(&format!(
@@ -417,6 +416,48 @@ path = "{}"
     ))
     .unwrap();
 
-    topology_run::run_topology(config).await.unwrap();
-    assert!(!output.exists() || std::fs::read_to_string(&output).unwrap().is_empty());
+    let error = topology_run::run_topology(config).await.unwrap_err();
+    assert!(error.contains("does-not-exist.jsonl"), "{error}");
+    assert!(!output.exists());
+}
+
+#[tokio::test]
+async fn topology_with_an_unwritable_sink_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.jsonl");
+    std::fs::write(
+        &input,
+        serde_json::to_string(&Event::now("truck-1", 0.0, 0.0).with_speed(10.0)).unwrap(),
+    )
+    .unwrap();
+
+    let config = parse_topology(&format!(
+        r#"
+[pipeline]
+name = "unwritable-output"
+
+[[pipeline.operators]]
+type = "filter"
+name = "moving"
+condition = "speed > 1.0"
+
+[pipeline.source]
+type = "file"
+path = "{}"
+
+[pipeline.sink]
+type = "file"
+path = "{}"
+"#,
+        input.display().to_string().replace('\\', "/"),
+        dir.path()
+            .join("no-such-directory/out.jsonl")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    ))
+    .unwrap();
+
+    let error = topology_run::run_topology(config).await.unwrap_err();
+    assert!(error.contains("no-such-directory"), "{error}");
 }

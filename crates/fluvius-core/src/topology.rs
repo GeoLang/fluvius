@@ -47,7 +47,7 @@ pub struct PipelineConfig {
     pub watermark: Option<WatermarkConfig>,
 }
 
-/// `[pipeline.window]` — tumbling, sliding, session, or count.
+/// `[pipeline.window]`, tumbling or count.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowConfig {
     #[serde(rename = "type")]
@@ -55,18 +55,30 @@ pub struct WindowConfig {
     #[serde(default)]
     pub duration_secs: Option<u64>,
     #[serde(default)]
-    pub slide_secs: Option<u64>,
-    #[serde(default)]
-    pub gap_secs: Option<u64>,
-    #[serde(default)]
     pub count: Option<usize>,
 }
 
-/// `[pipeline.watermark]` — event-time lateness before a late event is dropped.
+/// `[pipeline.watermark]`, how far behind the newest event, and how far ahead of the
+/// clock, an event can be before it is dropped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatermarkConfig {
     #[serde(default)]
     pub max_lateness_secs: u64,
+    #[serde(default = "default_max_future_secs")]
+    pub max_future_secs: u64,
+}
+
+fn default_max_future_secs() -> u64 {
+    60
+}
+
+impl Default for WatermarkConfig {
+    fn default() -> Self {
+        Self {
+            max_lateness_secs: 0,
+            max_future_secs: default_max_future_secs(),
+        }
+    }
 }
 
 impl WindowConfig {
@@ -77,27 +89,10 @@ impl WindowConfig {
             "tumbling" => {
                 let secs = self
                     .duration_secs
-                    .ok_or("window type tumbling needs duration_secs")?;
+                    .filter(|secs| *secs > 0)
+                    .ok_or("window type tumbling needs duration_secs above zero")?;
                 Ok(WindowStrategy::Tumbling {
                     duration: SignedDuration::from_secs(secs as i64),
-                })
-            }
-            "sliding" => {
-                let size = self
-                    .duration_secs
-                    .ok_or("window type sliding needs duration_secs")?;
-                let slide = self
-                    .slide_secs
-                    .ok_or("window type sliding needs slide_secs")?;
-                Ok(WindowStrategy::Sliding {
-                    size: SignedDuration::from_secs(size as i64),
-                    slide: SignedDuration::from_secs(slide as i64),
-                })
-            }
-            "session" => {
-                let gap = self.gap_secs.ok_or("window type session needs gap_secs")?;
-                Ok(WindowStrategy::Session {
-                    gap: SignedDuration::from_secs(gap as i64),
                 })
             }
             "count" => {
@@ -105,7 +100,7 @@ impl WindowConfig {
                 Ok(WindowStrategy::Count { size })
             }
             other => Err(format!(
-                "unknown window type {other:?}, expected tumbling, sliding, session, or count"
+                "unknown window type {other:?}, expected tumbling or count"
             )),
         }
     }
@@ -392,8 +387,34 @@ path = "out.jsonl"
         let window = config.pipeline.window.expect("window");
         assert_eq!(window.kind, "tumbling");
         assert_eq!(window.duration_secs, Some(10));
-        assert_eq!(config.pipeline.watermark.unwrap().max_lateness_secs, 2);
+        let watermark = config.pipeline.watermark.unwrap();
+        assert_eq!(watermark.max_lateness_secs, 2);
+        assert_eq!(watermark.max_future_secs, 60);
         assert!(window.strategy().is_ok());
+    }
+
+    #[test]
+    fn test_window_types_without_per_window_operator_state_are_rejected() {
+        for (kind, keys) in [
+            ("sliding", "duration_secs = 10\nslide_secs = 5"),
+            ("session", "gap_secs = 30"),
+        ] {
+            let toml = format!(
+                "[pipeline]\nname = \"w\"\n\n[pipeline.window]\ntype = \"{kind}\"\n{keys}\n"
+            );
+            let window = parse_topology(&toml).unwrap().pipeline.window.unwrap();
+            let err = window.strategy().unwrap_err();
+            assert!(err.contains(kind), "{err}");
+            assert!(err.contains("tumbling or count"), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_a_tumbling_window_of_zero_seconds_is_rejected() {
+        let toml = "[pipeline]\nname = \"w\"\n\n[pipeline.window]\ntype = \"tumbling\"\nduration_secs = 0\n";
+        let window = parse_topology(toml).unwrap().pipeline.window.unwrap();
+        let err = window.strategy().unwrap_err();
+        assert!(err.contains("duration_secs"), "{err}");
     }
 
     #[test]

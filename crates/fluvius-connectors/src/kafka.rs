@@ -1,14 +1,20 @@
 //! Kafka connector, produce/consume events via Apache Kafka (rdkafka).
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use fluvius_core::event::{Event, OutputEvent};
+use fluvius_core::event::{Event, KafkaOffset, OutputEvent};
+use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::error::KafkaResult;
 use rdkafka::message::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
+use rdkafka::types::RDKafkaRespErr;
 use rdkafka::util::Timeout;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Kafka connection configuration.
 #[derive(Debug, Clone)]
@@ -63,6 +69,67 @@ fn decode_event(bytes: &[u8]) -> Result<Event, KafkaError> {
     serde_json::from_slice(bytes).map_err(|e| KafkaError::Serialization(e.to_string()))
 }
 
+struct ResumeContext {
+    topic: String,
+    start_offset_by_partition: Mutex<BTreeMap<i32, i64>>,
+}
+
+impl ResumeContext {
+    fn set_start_offsets(&self, assigned: &mut TopicPartitionList) -> KafkaResult<()> {
+        let mut start_offset_by_partition = self
+            .start_offset_by_partition
+            .lock()
+            .expect("kafka start offsets poisoned");
+        let partitions: Vec<i32> = assigned.elements().iter().map(|e| e.partition()).collect();
+        for partition in partitions {
+            if let Some(offset) = start_offset_by_partition.remove(&partition) {
+                assigned.set_partition_offset(&self.topic, partition, Offset::Offset(offset))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ClientContext for ResumeContext {}
+
+impl ConsumerContext for ResumeContext {
+    fn rebalance(
+        &self,
+        consumer: &BaseConsumer<Self>,
+        event: RDKafkaRespErr,
+        partitions: &mut TopicPartitionList,
+    ) {
+        let outcome = match event {
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => self
+                .set_start_offsets(partitions)
+                .and_then(|()| consumer.assign(partitions)),
+            _ => consumer.unassign(),
+        };
+        if let Err(e) = outcome {
+            eprintln!("kafka partition assignment failed: {e}");
+        }
+    }
+}
+
+fn store_offsets(
+    consumer: &StreamConsumer<ResumeContext>,
+    topic: &str,
+    next_offset_by_partition: &BTreeMap<i32, i64>,
+) -> KafkaResult<()> {
+    let mut offsets = TopicPartitionList::new();
+    // librdkafka refuses to store an offset for a partition that moved to another consumer
+    for assigned in consumer.assignment()?.elements_for_topic(topic) {
+        if let Some(next_offset) = next_offset_by_partition.get(&assigned.partition()) {
+            offsets.add_partition_offset(
+                topic,
+                assigned.partition(),
+                Offset::Offset(*next_offset),
+            )?;
+        }
+    }
+    consumer.store_offsets(&offsets)
+}
+
 /// Kafka consumer source, reads events from a Kafka topic.
 pub struct KafkaSource {
     config: KafkaConfig,
@@ -73,10 +140,20 @@ impl KafkaSource {
         Self { config }
     }
 
-    /// Consume events into the given channel until the receiver is dropped.
-    pub async fn start(&self, sender: mpsc::Sender<Event>) -> Result<(), KafkaError> {
+    /// Consume events into the given channel until the receiver is dropped. Partitions
+    /// with an offset in `committable` start there, and only offsets put there are
+    /// committed to the group.
+    pub async fn start(
+        &self,
+        sender: mpsc::Sender<Event>,
+        mut committable: watch::Receiver<BTreeMap<i32, i64>>,
+    ) -> Result<(), KafkaError> {
         self.config.validate()?;
-        let consumer: StreamConsumer = ClientConfig::new()
+        let context = ResumeContext {
+            topic: self.config.topic.clone(),
+            start_offset_by_partition: Mutex::new(committable.borrow_and_update().clone()),
+        };
+        let consumer: StreamConsumer<ResumeContext> = ClientConfig::new()
             .set("bootstrap.servers", self.config.bootstrap_servers())
             .set(
                 "group.id",
@@ -87,8 +164,9 @@ impl KafkaSource {
             )
             .set("client.id", &self.config.client_id)
             .set("enable.auto.commit", "true")
+            .set("enable.auto.offset.store", "false")
             .set("auto.offset.reset", "earliest")
-            .create()
+            .create_with_context(context)
             .map_err(|e| KafkaError::Connection(e.to_string()))?;
 
         consumer
@@ -96,21 +174,36 @@ impl KafkaSource {
             .map_err(|e| KafkaError::Connection(e.to_string()))?;
 
         loop {
-            match consumer.recv().await {
-                Ok(msg) => {
-                    let Some(payload) = msg.payload() else {
-                        continue;
-                    };
-                    match decode_event(payload) {
-                        Ok(event) => {
-                            if sender.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => eprintln!("Warning: skipping malformed kafka message: {e}"),
+            let received = tokio::select! {
+                received = consumer.recv() => received,
+                changed = committable.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let next_offset_by_partition = committable.borrow_and_update().clone();
+                    if let Err(e) =
+                        store_offsets(&consumer, &self.config.topic, &next_offset_by_partition)
+                    {
+                        eprintln!("kafka offsets not stored, the next ones replace them: {e}");
+                    }
+                    continue;
+                }
+            };
+            let msg = received.map_err(|e| KafkaError::Connection(e.to_string()))?;
+            let Some(payload) = msg.payload() else {
+                continue;
+            };
+            match decode_event(payload) {
+                Ok(mut event) => {
+                    event.kafka_offset = Some(KafkaOffset {
+                        partition: msg.partition(),
+                        offset: msg.offset(),
+                    });
+                    if sender.send(event).await.is_err() {
+                        break;
                     }
                 }
-                Err(e) => return Err(KafkaError::Connection(e.to_string())),
+                Err(e) => eprintln!("Warning: skipping malformed kafka message: {e}"),
             }
         }
         Ok(())
@@ -172,6 +265,7 @@ pub enum KafkaError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdkafka::mocking::MockCluster;
 
     #[test]
     fn test_kafka_config() {
@@ -218,6 +312,74 @@ mod tests {
     #[test]
     fn test_decode_rejects_garbage() {
         assert!(decode_event(b"not json").is_err());
+    }
+
+    const TOPIC: &str = "gps";
+
+    async fn publish_events(config: &KafkaConfig, count: usize) {
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", config.bootstrap_servers())
+            .create()
+            .unwrap();
+        for i in 0..count {
+            let payload = serde_json::to_vec(&Event::now(format!("v{i}"), 0.0, 0.0)).unwrap();
+            producer
+                .send(
+                    FutureRecord::<(), _>::to(TOPIC).payload(&payload),
+                    Timeout::After(Duration::from_secs(30)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn read_offsets(
+        config: &KafkaConfig,
+        committable: &watch::Sender<BTreeMap<i32, i64>>,
+        count: usize,
+    ) -> (Vec<i64>, tokio::task::JoinHandle<Result<(), KafkaError>>) {
+        let (sender, mut events) = mpsc::channel(10);
+        let source = KafkaSource::new(config.clone());
+        let offsets = committable.subscribe();
+        let reading = tokio::spawn(async move { source.start(sender, offsets).await });
+        let mut read = Vec::new();
+        for _ in 0..count {
+            let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+                .await
+                .expect("timed out waiting for a kafka event")
+                .unwrap();
+            let read_from = event.kafka_offset.unwrap();
+            assert_eq!(read_from.partition, 0);
+            read.push(read_from.offset);
+        }
+        (read, reading)
+    }
+
+    #[tokio::test]
+    async fn source_commits_only_processed_offsets_and_resumes_at_the_checkpoint() {
+        let cluster = MockCluster::new(1).unwrap();
+        cluster.create_topic(TOPIC, 1, 1).unwrap();
+        let config = KafkaConfig::new(vec![cluster.bootstrap_servers()], TOPIC);
+        publish_events(&config, 3).await;
+
+        let committable = watch::Sender::new(BTreeMap::new());
+        let (read, reading) = read_offsets(&config, &committable, 3).await;
+        assert_eq!(read, vec![0, 1, 2]);
+        committable.send_replace(BTreeMap::from([(0, 2)]));
+        drop(committable);
+        reading.await.unwrap().unwrap();
+
+        let committable = watch::Sender::new(BTreeMap::new());
+        let (read, reading) = read_offsets(&config, &committable, 1).await;
+        assert_eq!(read, vec![2], "the third event was never processed");
+        drop(committable);
+        reading.await.unwrap().unwrap();
+
+        let checkpointed = watch::Sender::new(BTreeMap::from([(0, 1)]));
+        let (read, reading) = read_offsets(&config, &checkpointed, 2).await;
+        assert_eq!(read, vec![1, 2], "the checkpoint is behind the group");
+        drop(checkpointed);
+        reading.await.unwrap().unwrap();
     }
 
     /// Round-trip through a real broker. Needs docker; run with:
@@ -276,7 +438,8 @@ mod tests {
         let source = KafkaSource::new(config);
 
         let (tx, mut rx) = mpsc::channel(16);
-        let consume = tokio::spawn(async move { source.start(tx).await });
+        let (_committable, offsets) = watch::channel(BTreeMap::new());
+        let consume = tokio::spawn(async move { source.start(tx, offsets).await });
 
         // give the consumer time to join and subscribe
         tokio::time::sleep(Duration::from_secs(3)).await;

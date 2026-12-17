@@ -1,10 +1,16 @@
 //! MQTT connector, publish/subscribe events via MQTT (rumqttc).
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use fluvius_core::event::{Event, OutputEvent};
-use rumqttc::{AsyncClient, Event as MqttEvent, MqttOptions, Packet, QoS};
-use tokio::sync::mpsc;
+use rumqttc::{
+    AsyncClient, ConnectReturnCode, ConnectionError, Event as MqttEvent, EventLoop, MqttOptions,
+    Outgoing, Packet, QoS,
+};
+use tokio::sync::{mpsc, watch};
+
+use crate::websocket::{RECONNECT_BACKOFF_FACTOR, RECONNECT_FIRST_DELAY, RECONNECT_MAX_DELAY};
 
 /// MQTT connection configuration.
 #[derive(Debug, Clone)]
@@ -119,6 +125,24 @@ fn decode_event(bytes: &[u8]) -> Result<Event, MqttError> {
     serde_json::from_slice(bytes).map_err(|e| MqttError::Serialization(e.to_string()))
 }
 
+async fn wait_to_reconnect(
+    broker_url: &str,
+    error: ConnectionError,
+    delay: &mut Duration,
+) -> Result<(), MqttError> {
+    if let ConnectionError::ConnectionRefused(code) = error
+        && code != ConnectReturnCode::ServiceUnavailable
+    {
+        return Err(MqttError::Connection(format!(
+            "{broker_url} refused the connection: {code:?}"
+        )));
+    }
+    eprintln!("mqtt broker {broker_url} unreachable: {error}");
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * RECONNECT_BACKOFF_FACTOR).min(RECONNECT_MAX_DELAY);
+    Ok(())
+}
+
 /// MQTT subscriber source, reads events from an MQTT topic.
 pub struct MqttSource {
     config: MqttConfig,
@@ -129,17 +153,23 @@ impl MqttSource {
         Self { config }
     }
 
-    /// Subscribe and forward decoded events until the receiver is dropped.
+    /// Subscribe and forward decoded events until the receiver is dropped. A lost
+    /// connection is retried, a connection the broker refuses fails.
     pub async fn start(&self, sender: mpsc::Sender<Event>) -> Result<(), MqttError> {
         self.config.validate()?;
         let (client, mut eventloop) = AsyncClient::new(self.config.options()?, 100);
-        client
-            .subscribe(&self.config.topic, self.config.qos.into())
-            .await
-            .map_err(|e| MqttError::Connection(e.to_string()))?;
+        let mut delay = RECONNECT_FIRST_DELAY;
 
         loop {
             match eventloop.poll().await {
+                Ok(MqttEvent::Incoming(Packet::ConnAck(_))) => {
+                    delay = RECONNECT_FIRST_DELAY;
+                    // brokers drop the subscriptions of a clean session on disconnect
+                    client
+                        .subscribe(&self.config.topic, self.config.qos.into())
+                        .await
+                        .map_err(|e| MqttError::Connection(e.to_string()))?;
+                }
                 Ok(MqttEvent::Incoming(Packet::Publish(publish))) => {
                     match decode_event(&publish.payload) {
                         Ok(event) => {
@@ -151,7 +181,7 @@ impl MqttSource {
                     }
                 }
                 Ok(_) => {}
-                Err(e) => return Err(MqttError::Connection(e.to_string())),
+                Err(e) => wait_to_reconnect(&self.config.broker_url, e, &mut delay).await?,
             }
         }
         Ok(())
@@ -166,31 +196,92 @@ impl MqttSource {
 pub struct MqttSink {
     config: MqttConfig,
     client: AsyncClient,
+    eventloop: EventLoop,
 }
 
 impl MqttSink {
-    /// Connect and start driving the event loop so publishes flush.
     pub fn new(config: MqttConfig) -> Result<Self, MqttError> {
         config.validate()?;
-        let (client, mut eventloop) = AsyncClient::new(config.options()?, 100);
-        // the eventloop must be polled for publishes to reach the broker
-        tokio::spawn(async move { while eventloop.poll().await.is_ok() {} });
-        Ok(Self { config, client })
+        let (client, eventloop) = AsyncClient::new(config.options()?, 100);
+        Ok(Self {
+            config,
+            client,
+            eventloop,
+        })
     }
 
-    /// Publish an output event.
-    pub async fn send(&self, event: &OutputEvent) -> Result<(), MqttError> {
-        let payload = encode_output(event)?;
-        self.client
-            .publish(&self.config.topic, self.config.qos.into(), false, payload)
-            .await
-            .map_err(|e| MqttError::Publish(e.to_string()))?;
-        Ok(())
+    /// Publish outputs until the channel closes and the broker has every one of them. A
+    /// lost connection is retried, a connection the broker refuses fails.
+    pub async fn run(self, mut outputs: mpsc::Receiver<OutputEvent>) -> Result<(), MqttError> {
+        let Self {
+            config,
+            client,
+            eventloop,
+        } = self;
+        let qos = QoS::from(config.qos);
+        let (delivered_sender, mut delivered) = watch::channel(0_u64);
+
+        let publish_all = async {
+            let mut published = 0;
+            while let Some(event) = outputs.recv().await {
+                client
+                    .publish(&config.topic, qos, false, encode_output(&event)?)
+                    .await
+                    .map_err(|e| MqttError::Publish(e.to_string()))?;
+                published += 1;
+            }
+            delivered
+                .wait_for(|count| *count >= published)
+                .await
+                .map_err(|e| MqttError::Publish(e.to_string()))?;
+            Ok::<(), MqttError>(())
+        };
+
+        tokio::select! {
+            result = publish_all => result,
+            error = deliver(&config.broker_url, eventloop, qos, delivered_sender) => Err(error),
+        }
     }
 
     pub fn config(&self) -> &MqttConfig {
         &self.config
     }
+}
+
+async fn deliver(
+    broker_url: &str,
+    mut eventloop: EventLoop,
+    qos: QoS,
+    delivered: watch::Sender<u64>,
+) -> MqttError {
+    let mut unsent = VecDeque::new();
+    let mut delay = RECONNECT_FIRST_DELAY;
+    loop {
+        match eventloop.poll().await {
+            Ok(MqttEvent::Incoming(Packet::ConnAck(_))) => {
+                delay = RECONNECT_FIRST_DELAY;
+                eventloop.pending.append(&mut unsent);
+            }
+            Ok(event) if is_delivery(&event, qos) => delivered.send_modify(|count| *count += 1),
+            Ok(_) => {}
+            Err(e) => {
+                // rumqttc clears its pending publishes when the broker starts a new session
+                unsent.append(&mut eventloop.pending);
+                if let Err(refused) = wait_to_reconnect(broker_url, e, &mut delay).await {
+                    return refused;
+                }
+            }
+        }
+    }
+}
+
+fn is_delivery(event: &MqttEvent, qos: QoS) -> bool {
+    matches!(
+        (qos, event),
+        (QoS::AtMostOnce, MqttEvent::Outgoing(Outgoing::Publish(_)))
+            | (QoS::AtLeastOnce, MqttEvent::Incoming(Packet::PubAck(_)))
+            | (QoS::ExactlyOnce, MqttEvent::Incoming(Packet::PubComp(_)))
+    )
 }
 
 /// MQTT-related errors.
@@ -209,6 +300,8 @@ pub enum MqttError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn test_mqtt_config() {
@@ -275,6 +368,128 @@ mod tests {
     #[test]
     fn test_decode_rejects_garbage() {
         assert!(decode_event(b"{bad").is_err());
+    }
+
+    const CONNECT: u8 = 1;
+    const PUBLISH: u8 = 3;
+    const SUBSCRIBE: u8 = 8;
+    const ACCEPTED: u8 = 0;
+    const NOT_AUTHORIZED: u8 = 5;
+
+    async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let packet_type = stream.read_u8().await.unwrap() >> 4;
+        let mut length = 0;
+        let mut shift = 0;
+        loop {
+            let byte = stream.read_u8().await.unwrap();
+            length |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await.unwrap();
+        (packet_type, body)
+    }
+
+    async fn accept_client(listener: &TcpListener, return_code: u8) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(read_packet(&mut stream).await.0, CONNECT);
+        stream.write_all(&[0x20, 2, 0, return_code]).await.unwrap();
+        stream
+    }
+
+    async fn broker() -> (TcpListener, MqttConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = MqttConfig::new(format!("mqtt://{address}"), "gps");
+        (listener, config)
+    }
+
+    async fn send_event_to_subscriber(listener: &TcpListener, entity: &str) -> TcpStream {
+        let mut stream = accept_client(listener, ACCEPTED).await;
+        let (packet_type, body) = read_packet(&mut stream).await;
+        assert_eq!(packet_type, SUBSCRIBE);
+        stream
+            .write_all(&[0x90, 3, body[0], body[1], 1])
+            .await
+            .unwrap();
+
+        let mut publish = b"\x00\x03gps".to_vec();
+        publish.extend(serde_json::to_vec(&Event::now(entity, 1.0, 2.0)).unwrap());
+        let length = publish.len();
+        let header = [0x30, (length & 0x7f) as u8 | 0x80, (length >> 7) as u8];
+        stream.write_all(&header).await.unwrap();
+        stream.write_all(&publish).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn source_resubscribes_after_the_broker_restarts() {
+        let (listener, config) = broker().await;
+        let broker = tokio::spawn(async move {
+            drop(send_event_to_subscriber(&listener, "before").await);
+            send_event_to_subscriber(&listener, "after").await
+        });
+
+        let (sender, mut events) = mpsc::channel(10);
+        let reading = tokio::spawn(async move { MqttSource::new(config).start(sender).await });
+        assert_eq!(events.recv().await.unwrap().entity_id, "before");
+        assert_eq!(events.recv().await.unwrap().entity_id, "after");
+
+        let _stream = broker.await.unwrap();
+        reading.abort();
+    }
+
+    #[tokio::test]
+    async fn source_fails_when_the_broker_refuses_it() {
+        let (listener, config) = broker().await;
+        tokio::spawn(async move { accept_client(&listener, NOT_AUTHORIZED).await });
+
+        let (sender, _events) = mpsc::channel(10);
+        let error = MqttSource::new(config).start(sender).await.unwrap_err();
+        assert!(error.to_string().contains("NotAuthorized"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sink_delivers_every_output_before_it_returns_across_a_broker_restart() {
+        let (listener, config) = broker().await;
+        let broker = tokio::spawn(async move {
+            let mut lost = accept_client(&listener, ACCEPTED).await;
+            assert_eq!(read_packet(&mut lost).await.0, PUBLISH);
+            drop(lost);
+
+            let mut stream = accept_client(&listener, ACCEPTED).await;
+            let mut entities = Vec::new();
+            for _ in 0..3 {
+                let (packet_type, body) = read_packet(&mut stream).await;
+                assert_eq!(packet_type, PUBLISH);
+                // the topic is five bytes with its length, then the packet id
+                let output: OutputEvent = serde_json::from_slice(&body[7..]).unwrap();
+                entities.push(output.source_event.entity_id);
+                stream
+                    .write_all(&[0x40, 2, body[5], body[6]])
+                    .await
+                    .unwrap();
+            }
+            (entities, stream)
+        });
+
+        let (sender, outputs) = mpsc::channel(10);
+        for entity in ["v1", "v2", "v3"] {
+            let output = OutputEvent {
+                source_event: Event::now(entity, 1.0, 2.0),
+                operator: "proximity".into(),
+                payload: serde_json::json!({}),
+            };
+            sender.send(output).await.unwrap();
+        }
+        drop(sender);
+        MqttSink::new(config).unwrap().run(outputs).await.unwrap();
+
+        let (entities, _stream) = broker.await.unwrap();
+        assert_eq!(entities, vec!["v1", "v2", "v3"]);
     }
 
     /// Round-trip through a real mosquitto broker. Needs docker; run with:

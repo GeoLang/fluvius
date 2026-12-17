@@ -30,6 +30,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-17: with `max_lateness_secs` above 0, a tumbling window summary also held the
+  events of the next window that arrived before it closed. Those events now wait, so
+  their alerts are up to `max_lateness_secs` late.
+- 2026-12-17: `spatial_agg` discarded the cells below `threshold` when a window closed or
+  the stream ended. They are emitted.
+- 2026-12-17: one event with a timestamp far in the future made every later event late in
+  a windowed topology. An event more than `[pipeline.watermark] max_future_secs` ahead of
+  the clock, 60 by default, is dropped and counted in `fluvius_events_future_total`.
+- 2026-12-17: a missing input file, a full disk, a taken WebSocket address or a broker
+  error ended a run with "Topology complete" and exit code 0. The run fails.
+- 2026-12-17: an MQTT broker restart ended the source and the sink, and the last outputs
+  of a run could be lost. Both reconnect, and the run waits for the broker to have every
+  output.
+- 2026-12-17: Kafka offsets were committed when an event was read, so a crash skipped the
+  events since the last checkpoint. They are stored in the checkpoint and committed after
+  it.
+- 2026-12-17: `spatial_agg` mean, min and max treated an event with no speed as speed 0.
+  `value` is `null` when no event in the cell has a speed.
 - 2026-09-23: the watermark drops an event more than `max_lateness_secs` behind the
   newest event time. It dropped only at twice that, and an out-of-order event
   inside the window moved the watermark back.
@@ -67,6 +85,10 @@ All notable changes to this project will be documented in this file.
 
 ### Removed
 
+- 2026-12-17: `sliding` and `session` windows. Closing one window reset the operators for
+  every other open window, so their summaries were wrong. A topology that names one fails
+  at startup. A checkpoint written before this version loses its open windows and its
+  `spatial_agg` cells, with a message.
 - 2026-09-02: `fluvius_core::edge`, `fluvius_core::predict` and
   `fluvius_core::tenant`. No pipeline, topology or CLI command reached them.
   `SpatialIndex::query_nearest` and `SpatialIndex::query_radius` went with them,

@@ -1,8 +1,10 @@
 //! Stream processing pipeline — connects sources, operators, and sinks.
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::checkpoint::CheckpointManager;
 use crate::event::{Event, OutputEvent};
@@ -10,11 +12,12 @@ use crate::metrics::Metrics;
 use crate::operator::{MapOperator, StatefulOperator};
 use crate::state::StateStore;
 use crate::watermark::Watermark;
-use crate::window::{WindowManager, WindowStrategy};
+use crate::window::{Window, WindowManager, WindowStrategy};
 
 /// State store key for the open windows. Stateful stages are keyed by their own name,
 /// and the dot keeps this out of that space.
 const WINDOW_STATE_KEY: &str = "pipeline.windows";
+const KAFKA_STATE_KEY: &str = "pipeline.kafka";
 
 /// One step in a pipeline's operator chain.
 pub enum Stage {
@@ -30,11 +33,26 @@ pub enum Stage {
 pub struct Pipeline {
     name: String,
     stages: Vec<Stage>,
-    windows: Option<WindowManager>,
-    watermark: Option<Watermark>,
+    windowing: Option<Windowing>,
     metrics: Metrics,
     checkpoints: Option<Checkpoints>,
+    kafka: Option<KafkaProgress>,
+    committable_offsets: watch::Sender<BTreeMap<i32, i64>>,
 }
+
+struct Windowing {
+    windows: WindowManager,
+    watermark: Watermark,
+    max_future: SignedDuration,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KafkaProgress {
+    topic: String,
+    next_offset_by_partition: BTreeMap<i32, i64>,
+}
+
+struct SinkClosed;
 
 /// Where periodic checkpoints go and how often they are written.
 struct Checkpoints {
@@ -47,10 +65,11 @@ impl Pipeline {
         Self {
             name: name.into(),
             stages: Vec::new(),
-            windows: None,
-            watermark: None,
+            windowing: None,
             metrics: Metrics::new(),
             checkpoints: None,
+            kafka: None,
+            committable_offsets: watch::Sender::new(BTreeMap::new()),
         }
     }
 
@@ -92,9 +111,28 @@ impl Pipeline {
                 op.restore(entry.value);
             }
         }
-        if let (Some(windows), Some(entry)) = (&mut self.windows, store.get(WINDOW_STATE_KEY)) {
-            windows.restore(entry.value);
+        if let (Some(windowing), Some(entry)) = (&mut self.windowing, store.get(WINDOW_STATE_KEY)) {
+            windowing.windows.restore(entry.value);
         }
+        if let Some(entry) = store.get(KAFKA_STATE_KEY) {
+            self.kafka = crate::operator::restored("kafka offsets", entry.value);
+        }
+    }
+
+    pub fn track_kafka_offsets(&mut self, topic: &str) -> watch::Receiver<BTreeMap<i32, i64>> {
+        let next_offset_by_partition = self
+            .kafka
+            .take()
+            .filter(|restored| restored.topic == topic)
+            .map(|restored| restored.next_offset_by_partition)
+            .unwrap_or_default();
+        self.committable_offsets
+            .send_replace(next_offset_by_partition.clone());
+        self.kafka = Some(KafkaProgress {
+            topic: topic.to_string(),
+            next_offset_by_partition,
+        });
+        self.committable_offsets.subscribe()
     }
 
     /// The counters this pipeline updates as it runs. The handle is shared, so a
@@ -103,18 +141,20 @@ impl Pipeline {
         self.metrics.clone()
     }
 
-    /// Expire stateful stages when a tumbling (or other) window closes, using
-    /// event-time watermarks. Late events past `max_lateness` are dropped.
-    pub fn set_window(&mut self, strategy: WindowStrategy, max_lateness: SignedDuration) {
-        self.windows = Some(WindowManager::new(strategy));
-        self.watermark = Some(Watermark::new(max_lateness));
-    }
-
-    pub fn set_window_lateness_secs(&mut self, strategy: WindowStrategy, max_lateness_secs: u64) {
-        self.set_window(
-            strategy,
-            SignedDuration::from_secs(max_lateness_secs as i64),
-        );
+    /// Expire stateful stages when a window closes, using event-time watermarks. Late
+    /// events past `max_lateness` are dropped, and so are events more than `max_future`
+    /// ahead of the wall clock.
+    pub fn set_window(
+        &mut self,
+        strategy: WindowStrategy,
+        max_lateness: SignedDuration,
+        max_future: SignedDuration,
+    ) {
+        self.windowing = Some(Windowing {
+            windows: WindowManager::new(strategy),
+            watermark: Watermark::new(max_lateness),
+            max_future,
+        });
     }
 
     /// Append a stage to the operator chain.
@@ -151,7 +191,7 @@ impl Pipeline {
                 Some(ticker) => tokio::select! {
                     received = input.recv() => received,
                     _ = ticker.tick() => {
-                        write_checkpoint(&self.stages, self.windows.as_ref(), &mut checkpoints);
+                        self.write_checkpoint(&mut checkpoints);
                         continue;
                     }
                 },
@@ -160,123 +200,218 @@ impl Pipeline {
             let Some(event) = received else {
                 break;
             };
-            metrics.inc_received();
 
-            if let Some(wm) = &mut self.watermark
-                && !wm.advance(&event.timestamp)
-            {
-                metrics.inc_late();
-                continue;
+            let kafka_offset = event.kafka_offset;
+            if self.process(event, &output).await.is_err() {
+                return metrics;
             }
-            if let (Some(wm), Some(windows)) = (&self.watermark, &mut self.windows) {
-                for _expired in windows.expire(wm.current()) {
-                    if !flush_stateful(&mut self.stages, &output, &metrics).await {
-                        return metrics;
-                    }
+            if let (Some(kafka), Some(read)) = (&mut self.kafka, kafka_offset) {
+                kafka
+                    .next_offset_by_partition
+                    .insert(read.partition, read.offset + 1);
+                if checkpoints.is_none() {
+                    self.committable_offsets
+                        .send_replace(kafka.next_offset_by_partition.clone());
                 }
-            }
-
-            let mut current = event;
-            let mut processing_time = std::time::Duration::ZERO;
-
-            for stage in &mut self.stages {
-                let started = std::time::Instant::now();
-                match stage {
-                    Stage::Map(op) => {
-                        let produced = op.process(&current);
-                        processing_time += started.elapsed();
-                        match produced {
-                            Some(out) => {
-                                current = out.source_event.clone();
-                                if output.send(out).await.is_err() {
-                                    return metrics;
-                                }
-                                metrics.inc_emitted();
-                            }
-                            None => {
-                                metrics.inc_filtered();
-                                break;
-                            }
-                        }
-                    }
-                    Stage::Stateful(op) => {
-                        let produced = op.process(&current);
-                        processing_time += started.elapsed();
-                        for out in produced {
-                            if output.send(out).await.is_err() {
-                                return metrics;
-                            }
-                            metrics.inc_emitted();
-                        }
-                    }
-                }
-            }
-            metrics.record_processing_time(processing_time.as_micros() as u64);
-
-            if let Some(windows) = &mut self.windows {
-                windows.assign(current);
             }
         }
 
         // written before the closing flush, so the state a resume sees is the live
         // state a crash would have left, the same state the periodic writes capture
-        write_checkpoint(&self.stages, self.windows.as_ref(), &mut checkpoints);
-        let _ = flush_stateful(&mut self.stages, &output, &metrics).await;
+        self.write_checkpoint(&mut checkpoints);
+        let _ = self.close_all_windows(&output).await;
         self.checkpoints = checkpoints;
         metrics
     }
-}
 
-/// Snapshot every stateful stage and the open windows, then write it to disk.
-fn write_checkpoint(
-    stages: &[Stage],
-    windows: Option<&WindowManager>,
-    checkpoints: &mut Option<Checkpoints>,
-) {
-    let Some(checkpoints) = checkpoints.as_mut() else {
-        return;
-    };
+    async fn process(
+        &mut self,
+        event: Event,
+        output: &mpsc::Sender<OutputEvent>,
+    ) -> Result<(), SinkClosed> {
+        let metrics = &self.metrics;
+        let stages = &mut self.stages;
+        metrics.inc_received();
 
-    let store = StateStore::new();
-    for stage in stages {
-        if let Stage::Stateful(op) = stage {
-            store.set(op.name(), op.snapshot());
+        let Some(Windowing {
+            windows,
+            watermark,
+            max_future,
+        }) = &mut self.windowing
+        else {
+            run_stages(stages, event, output, metrics).await?;
+            return Ok(());
+        };
+
+        if event.timestamp.duration_since(Timestamp::now()) > *max_future {
+            eprintln!(
+                "Warning: dropping event {} of {}, its timestamp {} is ahead of the clock",
+                event.id, event.entity_id, event.timestamp
+            );
+            metrics.inc_future();
+            return Ok(());
+        }
+        if !watermark.advance(&event.timestamp) {
+            metrics.inc_late();
+            return Ok(());
+        }
+
+        let (arrival_stages, windowed_stages) = split_at_first_stateful(stages);
+        for window in windows.expire(watermark.current()) {
+            close_window(window, windowed_stages, output, metrics).await?;
+        }
+        for waiting in windows.release(watermark.current()) {
+            run_stages(windowed_stages, waiting, output, metrics).await?;
+        }
+
+        let index = windows.assign(event.timestamp);
+        if windows.earlier_windows_closed(index, watermark.current()) {
+            run_stages(stages, event, output, metrics).await?;
+        } else if let Some(passed) = run_stages(arrival_stages, event, output, metrics).await? {
+            windows.hold(index, passed);
+        }
+        Ok(())
+    }
+
+    async fn close_all_windows(
+        &mut self,
+        output: &mpsc::Sender<OutputEvent>,
+    ) -> Result<(), SinkClosed> {
+        let open_windows = match &mut self.windowing {
+            Some(windowing) => windowing.windows.close_all(),
+            None => Vec::new(),
+        };
+        if open_windows.is_empty() {
+            return flush_stateful(&mut self.stages, output, &self.metrics).await;
+        }
+
+        let (_, windowed_stages) = split_at_first_stateful(&mut self.stages);
+        for window in open_windows {
+            close_window(window, windowed_stages, output, &self.metrics).await?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot every stateful stage, the open windows and the Kafka offsets, then write
+    /// it to disk.
+    fn write_checkpoint(&self, checkpoints: &mut Option<Checkpoints>) {
+        let Some(checkpoints) = checkpoints.as_mut() else {
+            return;
+        };
+
+        let store = StateStore::new();
+        for stage in &self.stages {
+            if let Stage::Stateful(op) = stage {
+                store.set(op.name(), op.snapshot());
+            }
+        }
+        if let Some(windowing) = &self.windowing {
+            store.set(WINDOW_STATE_KEY, windowing.windows.snapshot());
+        }
+        if let Some(kafka) = &self.kafka {
+            store.set(KAFKA_STATE_KEY, serde_json::json!(kafka));
+        }
+
+        if let Err(e) = checkpoints.manager.checkpoint(&store) {
+            eprintln!("checkpoint write failed: {e}");
+            return;
+        }
+        if let Some(kafka) = &self.kafka {
+            self.committable_offsets
+                .send_replace(kafka.next_offset_by_partition.clone());
         }
     }
-    if let Some(windows) = windows {
-        store.set(WINDOW_STATE_KEY, windows.snapshot());
-    }
-
-    if let Err(e) = checkpoints.manager.checkpoint(&store) {
-        eprintln!("checkpoint write failed: {e}");
-    }
 }
 
-/// true if the sink is still accepting
+fn split_at_first_stateful(stages: &mut [Stage]) -> (&mut [Stage], &mut [Stage]) {
+    let first_stateful = stages
+        .iter()
+        .position(|stage| matches!(stage, Stage::Stateful(_)))
+        .unwrap_or(stages.len());
+    stages.split_at_mut(first_stateful)
+}
+
+async fn run_stages(
+    stages: &mut [Stage],
+    event: Event,
+    output: &mpsc::Sender<OutputEvent>,
+    metrics: &Metrics,
+) -> Result<Option<Event>, SinkClosed> {
+    let mut current = Some(event);
+    let mut processing_time = std::time::Duration::ZERO;
+
+    for stage in stages {
+        let Some(event) = &current else {
+            break;
+        };
+        let started = std::time::Instant::now();
+        match stage {
+            Stage::Map(op) => {
+                let produced = op.process(event);
+                processing_time += started.elapsed();
+                current = match produced {
+                    Some(out) => {
+                        let passed = out.source_event.clone();
+                        output.send(out).await.map_err(|_| SinkClosed)?;
+                        metrics.inc_emitted();
+                        Some(passed)
+                    }
+                    None => {
+                        metrics.inc_filtered();
+                        None
+                    }
+                };
+            }
+            Stage::Stateful(op) => {
+                let produced = op.process(event);
+                processing_time += started.elapsed();
+                for out in produced {
+                    output.send(out).await.map_err(|_| SinkClosed)?;
+                    metrics.inc_emitted();
+                }
+            }
+        }
+    }
+
+    metrics.record_processing_time(processing_time.as_micros() as u64);
+    Ok(current)
+}
+
+async fn close_window(
+    window: Window,
+    stages: &mut [Stage],
+    output: &mpsc::Sender<OutputEvent>,
+    metrics: &Metrics,
+) -> Result<(), SinkClosed> {
+    for waiting in window.waiting {
+        run_stages(stages, waiting, output, metrics).await?;
+    }
+    flush_stateful(stages, output, metrics).await
+}
+
 async fn flush_stateful(
     stages: &mut [Stage],
     output: &mpsc::Sender<OutputEvent>,
     metrics: &Metrics,
-) -> bool {
+) -> Result<(), SinkClosed> {
     for stage in stages.iter_mut() {
         if let Stage::Stateful(op) = stage {
             for out in op.on_window_close() {
-                if output.send(out).await.is_err() {
-                    return false;
-                }
+                output.send(out).await.map_err(|_| SinkClosed)?;
                 metrics.inc_emitted();
             }
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::KafkaOffset;
     use crate::operator::{FilterOperator, RateLimiter};
-    use crate::window::WindowStrategy;
-    use jiff::Timestamp;
+
+    const ONE_MINUTE: SignedDuration = SignedDuration::from_secs(60);
 
     #[tokio::test]
     async fn test_pipeline_basic() {
@@ -576,6 +711,7 @@ mod tests {
                 duration: SignedDuration::from_secs(10),
             },
             SignedDuration::from_secs(0),
+            ONE_MINUTE,
         );
 
         let ts = Timestamp::from_second(1000).unwrap();
@@ -612,6 +748,7 @@ mod tests {
         pipeline.set_window(
             WindowStrategy::Count { size: 3 },
             SignedDuration::from_secs(0),
+            ONE_MINUTE,
         );
 
         let ts = Timestamp::from_second(1000).unwrap();
@@ -748,6 +885,7 @@ mod tests {
                 duration: SignedDuration::from_secs(10),
             },
             SignedDuration::from_secs(2),
+            ONE_MINUTE,
         );
 
         let ts = Timestamp::from_second(100).unwrap();
@@ -769,5 +907,159 @@ mod tests {
         assert_eq!(metrics.events_late(), 1);
         assert_eq!(metrics.events_received(), 2);
         assert_eq!(metrics.events_emitted(), 1);
+    }
+
+    async fn window_totals(
+        strategy: WindowStrategy,
+        max_lateness_secs: i64,
+        event_seconds: &[i64],
+    ) -> Vec<u64> {
+        let mut pipeline = Pipeline::new("windows");
+        pipeline.add_operator(Arc::new(FilterOperator::new("pass", |_| true)));
+        pipeline.add_stage(Stage::Stateful(Box::new(Counter { seen: 0 })));
+        pipeline.set_window(
+            strategy,
+            SignedDuration::from_secs(max_lateness_secs),
+            ONE_MINUTE,
+        );
+
+        let (tx_in, rx_in) = mpsc::channel(100);
+        let (tx_out, mut rx_out) = mpsc::channel(100);
+        for second in event_seconds {
+            let at = Timestamp::from_second(*second).unwrap();
+            tx_in.send(Event::new("v1", 0.0, 0.0, at)).await.unwrap();
+        }
+        drop(tx_in);
+
+        let metrics = pipeline.run(rx_in, tx_out).await;
+        assert_eq!(metrics.events_late(), 0);
+
+        let mut totals = Vec::new();
+        while let Some(out) = rx_out.recv().await {
+            if let Some(total) = out.payload.get("total") {
+                totals.push(total.as_u64().unwrap());
+            }
+        }
+        totals
+    }
+
+    const TEN_SECOND_WINDOWS: WindowStrategy = WindowStrategy::Tumbling {
+        duration: SignedDuration::from_secs(10),
+    };
+
+    #[tokio::test]
+    async fn a_summary_leaves_out_events_of_the_next_window_that_arrive_before_it_closes() {
+        // 1011 arrives while the 1000 to 1010 window still waits for late events
+        let totals = window_totals(TEN_SECOND_WINDOWS, 2, &[1000, 1011, 1009, 1013]).await;
+        assert_eq!(totals, vec![2, 2]);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_stream_closes_each_open_window_on_its_own() {
+        let totals = window_totals(TEN_SECOND_WINDOWS, 2, &[1000, 1011]).await;
+        assert_eq!(totals, vec![1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_count_window_holds_nothing_back_for_late_events() {
+        let totals = window_totals(WindowStrategy::Count { size: 2 }, 5, &[1000, 1001, 1002]).await;
+        assert_eq!(totals, vec![2, 1]);
+    }
+
+    #[tokio::test]
+    async fn an_event_dated_next_year_does_not_make_later_events_late() {
+        let mut pipeline = Pipeline::new("wrong-clock");
+        pipeline.add_operator(Arc::new(FilterOperator::new("pass", |_| true)));
+        pipeline.set_window(TEN_SECOND_WINDOWS, SignedDuration::from_secs(2), ONE_MINUTE);
+
+        let now = Timestamp::now();
+        let (tx_in, rx_in) = mpsc::channel(10);
+        let (tx_out, mut rx_out) = mpsc::channel(10);
+        for (entity, at) in [
+            ("before", now),
+            ("wrong-clock", now + SignedDuration::from_hours(365 * 24)),
+            ("after", now + SignedDuration::from_secs(1)),
+        ] {
+            tx_in.send(Event::new(entity, 0.0, 0.0, at)).await.unwrap();
+        }
+        drop(tx_in);
+
+        let metrics = pipeline.run(rx_in, tx_out).await;
+        assert_eq!(metrics.events_late(), 0);
+        assert_eq!(metrics.events_future(), 1);
+
+        let mut passed = Vec::new();
+        while let Some(out) = rx_out.recv().await {
+            passed.push(out.source_event.entity_id);
+        }
+        assert_eq!(passed, vec!["before", "after"]);
+    }
+
+    fn kafka_event(partition: i32, offset: i64) -> Event {
+        let mut event = Event::now("v1", 0.0, 0.0);
+        event.kafka_offset = Some(KafkaOffset { partition, offset });
+        event
+    }
+
+    #[tokio::test]
+    async fn kafka_offsets_become_committable_only_once_a_checkpoint_covers_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pipeline = Pipeline::new("kafka");
+        pipeline.add_stage(Stage::Stateful(Box::new(Counter { seen: 0 })));
+        pipeline
+            .set_checkpoints(
+                CheckpointManager::new(dir.path(), 3).unwrap(),
+                std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+        let committable = pipeline.track_kafka_offsets("gps");
+
+        let (tx_in, rx_in) = mpsc::channel(10);
+        let (tx_out, mut rx_out) = mpsc::channel(10);
+        let run = tokio::spawn(async move { pipeline.run(rx_in, tx_out).await });
+        for event in [kafka_event(0, 41), kafka_event(1, 7), kafka_event(0, 42)] {
+            tx_in.send(event).await.unwrap();
+            rx_out.recv().await.unwrap();
+        }
+        assert!(committable.borrow().is_empty());
+
+        drop(tx_in);
+        run.await.unwrap();
+        let expected = BTreeMap::from([(0, 43), (1, 8)]);
+        assert_eq!(*committable.borrow(), expected);
+
+        let store = StateStore::new();
+        CheckpointManager::new(dir.path(), 3)
+            .unwrap()
+            .restore_latest(&store)
+            .unwrap()
+            .expect("the run wrote a checkpoint");
+        let mut resumed = Pipeline::new("resumed");
+        resumed.restore_from(&store);
+        assert_eq!(*resumed.track_kafka_offsets("gps").borrow(), expected);
+
+        let mut other_topic = Pipeline::new("other-topic");
+        other_topic.restore_from(&store);
+        assert!(
+            other_topic
+                .track_kafka_offsets("vessels")
+                .borrow()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn kafka_offsets_become_committable_after_processing_without_checkpoints() {
+        let mut pipeline = Pipeline::new("kafka");
+        pipeline.add_stage(Stage::Stateful(Box::new(Counter { seen: 0 })));
+        let committable = pipeline.track_kafka_offsets("gps");
+
+        let (tx_in, rx_in) = mpsc::channel(10);
+        let (tx_out, _rx_out) = mpsc::channel(10);
+        tx_in.send(kafka_event(0, 41)).await.unwrap();
+        drop(tx_in);
+        pipeline.run(rx_in, tx_out).await;
+
+        assert_eq!(*committable.borrow(), BTreeMap::from([(0, 42)]));
     }
 }

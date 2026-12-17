@@ -16,14 +16,14 @@ It runs as one `fluvius` binary, with no JVM.
 - **Geofencing**: enter and exit events per entity and zone. The library takes any polygon. A topology zone is a centre and radius in degrees, drawn as a 64-segment circle, and the `geofence` subcommand takes a bounding box.
 - **Proximity alerts**: an alert when two entities come within `radius_m` metres by haversine distance.
 - **Trajectory analysis**: speed anomalies above `max_speed_mps`, a stop alert after 30 s at or below 1 m/s, a 3-point smoothed position, and a per-entity summary of distance and average speed when a window closes or the stream ends.
-- **Spatial aggregation**: count, sum, mean, max or min per cell of a fixed lon/lat grid. A cell emits and resets once it holds `threshold` events. In a topology, sum, mean, max and min aggregate the event `speed`.
+- **Spatial aggregation**: count, sum, mean, max or min per cell of a fixed lon/lat grid. A cell emits and resets once it holds `threshold` events, and the cells below the threshold are emitted when a window closes or the stream ends. In a topology, sum, mean, max and min aggregate the event `speed` over the events that have one. `value` is `null` when none do.
 - **Map matching**: snaps each event to the nearest road given in the topology within `max_distance_m`, with a confidence that falls to 0 at that distance, and passes the snapped position downstream. An event with no road in range is marked `unmatched`. Events are matched one at a time, with no sequence model.
 
 ### Stream processing
 
 - **Complex event processing**: per-entity pattern sequences within `within_secs`, each step a condition plus an optional `near = [lon, lat, radius_deg]`.
-- **Windowing**: tumbling, sliding, session and count windows. `[pipeline.window]` flushes the stateful operators when a window closes. Count windows close when they fill, time windows close against the event-time watermark.
-- **Watermarks**: with a window set, the watermark trails the newest event time by `max_lateness_secs`, and an event before the watermark is dropped and counted as late.
+- **Windowing**: tumbling and count windows. `[pipeline.window]` flushes the stateful operators when a window closes. Count windows close when they fill, tumbling windows close against the event-time watermark.
+- **Watermarks**: with a window set, the watermark trails the newest event time by `max_lateness_secs`, and an event before the watermark is dropped and counted as late. An event more than `max_future_secs` ahead of the wall clock is dropped with a warning and does not move the watermark.
 - **R-tree spatial index**: entity positions kept current from the stream. The proximity operator is its only caller, through a bounding box query.
 
 ### Connectors
@@ -31,8 +31,8 @@ It runs as one `fluvius` binary, with no JVM.
 - **WebSocket**: a source url with a `ws://` or `wss://` scheme is a remote feed the runner connects to, retrying with a doubling delay up to 30 s when the feed drops or refuses. A source given as `host:port`, and every sink, binds a listener and waits for clients instead. `wss://` needs `--features tls`.
 - **File**: JSON lines in, JSON lines appended out.
 - **Stdout**: sink only, one JSON line per output.
-- **Kafka** (rdkafka): consumer source and producer sink over JSON events. `group_id` defaults to `fluvius`. Needs `--features kafka`, which builds a vendored librdkafka with cmake and a C compiler.
-- **MQTT** (rumqttc): subscriber source and publisher sink for JSON events over plain TCP. Enable `--features mqtt` and use a `broker_url` such as `mqtt://localhost:1883`. The `tls` feature is for WebSocket feeds. A topology can set `username`, `qos` (0, 1 or 2), `client_id`, and `password_env`. If `password_env` names an unset variable, startup fails.
+- **Kafka** (rdkafka): consumer source and producer sink over JSON events. `group_id` defaults to `fluvius`. An offset is committed once its event is processed, or with checkpoints on, once a checkpoint covers it. Needs `--features kafka`, which builds a vendored librdkafka with cmake and a C compiler.
+- **MQTT** (rumqttc): subscriber source and publisher sink for JSON events over plain TCP. Enable `--features mqtt` and use a `broker_url` such as `mqtt://localhost:1883`. The `tls` feature is for WebSocket feeds. A topology can set `username`, `qos` (0, 1 or 2), `client_id`, and `password_env`. If `password_env` names an unset variable, startup fails. A lost connection is retried like a WebSocket feed, and a run ends once the broker has every output. A broker that refuses the connection fails the run.
 
 A default build rejects a topology that uses Kafka, MQTT or a `wss://` feed at startup and names the missing feature.
 
@@ -40,7 +40,7 @@ A default build rejects a topology that uses Kafka, MQTT or a `wss://` feed at s
 
 - **Replay**: `[pipeline.replay]` replaces the source with a recorded file, paced by the event timestamps at any positive speed multiplier or `inf`.
 - **Checkpointing**: `[pipeline.checkpoint]` restores every stateful operator at startup and snapshots them on an interval and when the run ends, keeping the last `max_retained` snapshots.
-- **Prometheus metrics**: `[pipeline.metrics]` serves `fluvius_events_received_total`, `_emitted_total`, `_filtered_total`, `_late_total` and `fluvius_processing_time_avg_us` for the life of the run.
+- **Prometheus metrics**: `[pipeline.metrics]` serves `fluvius_events_received_total`, `_emitted_total`, `_filtered_total`, `_late_total`, `_future_total` and `fluvius_processing_time_avg_us` for the life of the run.
 
 ## Quick Start
 
@@ -137,6 +137,8 @@ A `filter` condition is one comparison of three whitespace-separated tokens, eit
 
 `filter` and `rate_limit` write every event they pass to the sink and drop the rest, so nothing downstream sees a dropped event. `map_match` writes every event, snapped or marked `unmatched`. `rate_limit` is a token bucket over the whole stream, not per entity: it passes `max_per_second` events, bursting up to one second's worth. The stateful operators write only their alerts and pass every event on. When the stream ends they are flushed, which is when `trajectory` writes its per-entity summaries.
 
+A source or sink that fails ends the run with an error and exit code 1.
+
 `[pipeline.window]` flushes the stateful operators when a window closes. `[pipeline.watermark]` only takes effect with a window:
 
 ```toml
@@ -146,9 +148,10 @@ duration_secs = 10
 
 [pipeline.watermark]
 max_lateness_secs = 2
+max_future_secs = 60
 ```
 
-`sliding` takes `duration_secs` and `slide_secs`, `session` takes `gap_secs`, and `count` takes `count`.
+`count` windows take `count`. `max_lateness_secs` defaults to 0 and `max_future_secs` to 60. With a lateness above 0, an event of the next window waits until the current one closes, so its alerts are up to `max_lateness_secs` late. Proximity forgets every position when a window closes, and geofence keeps which zones each entity is in.
 
 `[pipeline.replay]` replaces the source. `speed` is a multiplier over the recording (default 1.0), and `inf` replays as fast as the pipeline accepts events:
 
@@ -167,7 +170,7 @@ bind = "127.0.0.1:9090"
 path = "/metrics"
 ```
 
-`[pipeline.checkpoint]` makes a run resumable. At startup the latest snapshot in `dir` is loaded into every stateful operator by name, and a new one is written every `interval_secs` (default 60) and once when the run ends. A resumed geofence knows which entities were already inside a zone, and a resumed proximity operator knows where everything was:
+`[pipeline.checkpoint]` makes a run resumable. At startup the latest snapshot in `dir` is loaded into every stateful operator by name, and a new one is written every `interval_secs` (default 60) and once when the run ends. A resumed geofence knows which entities were already inside a zone, and a resumed proximity operator knows where everything was. A Kafka source resumes at the offsets in the snapshot, so the events after it are read again:
 
 ```toml
 [pipeline.checkpoint]

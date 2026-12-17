@@ -275,6 +275,23 @@ topic = "alerts"
 }
 
 #[tokio::test]
+async fn serve_fails_when_the_sink_address_is_taken() {
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_bind = taken.local_addr().unwrap().to_string();
+    let config = parse_topology("[pipeline]\nname = \"taken\"\n").unwrap();
+
+    let source_bind = free_addr().await;
+    let served = tokio::time::timeout(
+        Duration::from_secs(60),
+        topology_run::serve(config, &source_bind, &sink_bind),
+    )
+    .await
+    .expect("serve kept running without a sink");
+    let error = served.unwrap_err();
+    assert!(error.contains(&sink_bind), "{error}");
+}
+
+#[tokio::test]
 async fn serve_rejects_a_topology_with_an_unparsable_filter() {
     let config = parse_topology(
         r#"

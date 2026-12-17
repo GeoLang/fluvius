@@ -54,11 +54,9 @@
 </div>
 <div class="card">
 <h3>Windowing Engine</h3>
-<p>Event-time windows. A closing window only flushes the stateful operators. The pipeline discards what the window accumulated, so a window is not an aggregation unit.</p>
+<p>A closing window flushes the stateful operators, so each trajectory summary and grid cell covers one window.</p>
 <ul>
 <li>Tumbling, <code>duration_secs</code></li>
-<li>Sliding, <code>duration_secs</code> and <code>slide_secs</code></li>
-<li>Session, <code>gap_secs</code></li>
 <li>Count, <code>count</code>, closing when full</li>
 </ul>
 </div>
@@ -69,6 +67,7 @@
 <li>The watermark trails the newest event time by <code>max_lateness_secs</code></li>
 <li>An event before the watermark is dropped</li>
 <li>Dropped events count in <code>fluvius_events_late_total</code></li>
+<li>An event more than <code>max_future_secs</code> ahead of the clock is dropped too</li>
 </ul>
 </div>
 <div class="card">
@@ -106,7 +105,7 @@
 <li>Cell size in degrees</li>
 <li>Count, sum, mean, max or min, over event <code>speed</code> in a topology</li>
 <li>Unique entity count per cell</li>
-<li>A cell emits and resets at <code>threshold</code> events</li>
+<li>A cell emits and resets at <code>threshold</code> events, or when a window closes or the stream ends</li>
 </ul>
 </div>
 <div class="card">
@@ -126,6 +125,7 @@
 <li>Keyed by operator name</li>
 <li>Snapshots past <code>max_retained</code> are deleted</li>
 <li>JSON-serialized snapshots</li>
+<li>Kafka offsets are part of the snapshot</li>
 </ul>
 </div>
 <div class="card">
@@ -141,7 +141,7 @@
 <h3>Prometheus Metrics</h3>
 <p>Counters in exposition format, served over HTTP for the life of a run when the topology has a <code>[pipeline.metrics]</code> section, on <code>127.0.0.1:9090</code> by default.</p>
 <ul>
-<li>Events received/emitted/filtered/late</li>
+<li>Events received/emitted/filtered/late/ahead of the clock</li>
 <li>Average operator time per event</li>
 <li>Scraped from the configured path, <code>/metrics</code> by default</li>
 </ul>

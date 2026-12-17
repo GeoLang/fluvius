@@ -5,6 +5,7 @@
 //! Both `fluvius run --topology` and `fluvius serve` come through here; serve only
 //! swaps the source and sink for its websocket binds.
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,9 +29,34 @@ use fluvius_geo::proximity::ProximityOperator;
 use fluvius_geo::spatial_agg::{AggregateFunction, GridConfig, SpatialAggregator};
 use fluvius_geo::trajectory::TrajectoryOperator;
 use geo::{Coord, LineString, Polygon};
+use jiff::SignedDuration;
 use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinHandle};
 
 const CHANNEL_CAPACITY: usize = 10_000;
+
+type TaskResult = Result<(), String>;
+
+#[derive(Debug)]
+struct Source {
+    events: mpsc::Receiver<Event>,
+    task: JoinHandle<TaskResult>,
+}
+
+fn spawn_source<F>(read: impl FnOnce(mpsc::Sender<Event>) -> F) -> Source
+where
+    F: Future<Output = TaskResult> + Send + 'static,
+{
+    let (sender, events) = mpsc::channel(CHANNEL_CAPACITY);
+    let reading = read(sender.clone());
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            result = reading => result,
+            () = sender.closed() => Ok(()),
+        }
+    });
+    Source { events, task }
+}
 
 /// Run a topology against live websocket endpoints. Whatever source and sink the
 /// topology declares are replaced by the given binds, everything else is honoured.
@@ -74,17 +100,18 @@ pub async fn run_topology(config: TopologyConfig) -> Result<(), String> {
         pipeline.add_stage(build_stage(op)?);
     }
     if let Some(window) = &pipeline_cfg.window {
-        let lateness = pipeline_cfg
-            .watermark
-            .as_ref()
-            .map_or(0, |w| w.max_lateness_secs);
-        pipeline.set_window_lateness_secs(window.strategy()?, lateness);
+        let watermark = pipeline_cfg.watermark.unwrap_or_default();
+        pipeline.set_window(
+            window.strategy()?,
+            SignedDuration::from_secs(watermark.max_lateness_secs as i64),
+            SignedDuration::from_secs(watermark.max_future_secs as i64),
+        );
     }
     if let Some(checkpoint) = &pipeline_cfg.checkpoint {
         enable_checkpoints(checkpoint, &mut pipeline)?;
     }
 
-    let rx_in = match &pipeline_cfg.replay {
+    let source = match &pipeline_cfg.replay {
         Some(replay) => {
             if pipeline_cfg.source.is_some() {
                 eprintln!(
@@ -98,27 +125,56 @@ pub async fn run_topology(config: TopologyConfig) -> Result<(), String> {
             let source_cfg = pipeline_cfg
                 .source
                 .ok_or_else(|| "topology has no [pipeline.source]".to_string())?;
-            resolve_source(&source_cfg)?
+            resolve_source(&source_cfg, &mut pipeline)?
         }
     };
     let (tx_out, rx_out) = mpsc::channel(CHANNEL_CAPACITY);
-    let sink_handle = spawn_sink(&sink_cfg, rx_out)?;
+    let sink_task = spawn_sink(&sink_cfg, rx_out)?;
     let metrics_handle = spawn_metrics_endpoint(&pipeline_cfg.metrics, pipeline.metrics()).await?;
 
-    let metrics = pipeline.run(rx_in, tx_out).await;
-    // pipeline.run returns once the source channel closes, dropping tx_out, which
-    // closes the sink channel and lets the sink task finish.
-    let _ = sink_handle.await;
+    let outcome = run_to_the_end(&mut pipeline, source, tx_out, sink_task).await;
     if let Some(handle) = metrics_handle {
         handle.abort();
     }
+    let metrics = outcome?;
 
     println!("Topology complete:");
     println!("  Events received: {}", metrics.events_received());
     println!("  Events emitted: {}", metrics.events_emitted());
     println!("  Events filtered: {}", metrics.events_filtered());
     println!("  Events late: {}", metrics.events_late());
+    println!("  Events ahead of the clock: {}", metrics.events_future());
     Ok(())
+}
+
+const SINK_DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+async fn run_to_the_end(
+    pipeline: &mut Pipeline,
+    source: Source,
+    outputs: mpsc::Sender<OutputEvent>,
+    mut sink_task: JoinHandle<TaskResult>,
+) -> Result<Metrics, String> {
+    let metrics = tokio::select! {
+        metrics = pipeline.run(source.events, outputs) => metrics,
+        ended = &mut sink_task => {
+            task_result("sink", ended)?;
+            return Err("the sink ended before the source".to_string());
+        }
+    };
+    // pipeline.run returns once the source channel closes, dropping the outputs sender,
+    // which closes the sink channel and lets the sink task finish.
+    if let Err(error) = task_result("source", source.task.await) {
+        // websocket sinks keep listening after the last output
+        let _ = tokio::time::timeout(SINK_DRAIN_LIMIT, sink_task).await;
+        return Err(error);
+    }
+    task_result("sink", sink_task.await)?;
+    Ok(metrics)
+}
+
+fn task_result(task: &str, ended: Result<TaskResult, JoinError>) -> TaskResult {
+    ended.map_err(|e| format!("the {task} task failed: {e}"))?
 }
 
 /// Restore the latest checkpoint into every stage and arm the periodic writes.
@@ -163,24 +219,25 @@ async fn spawn_metrics_endpoint(
 }
 
 /// Feed the pipeline from a recorded file, paced by the event timestamps.
-fn replay_source(config: &ReplayConfig) -> Result<mpsc::Receiver<Event>, String> {
+fn replay_source(config: &ReplayConfig) -> Result<Source, String> {
     let speed = match config.speed {
         s if s.is_infinite() && s.is_sign_positive() => ReplaySpeed::MaxSpeed,
         s if s > 0.0 => ReplaySpeed::Multiplied(s),
         s => return Err(format!("replay speed must be positive or inf, got {s}")),
     };
 
-    let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
     let path = config.file.clone();
-    tokio::spawn(async move {
-        match file::read_jsonl(Path::new(&path)).await {
-            Ok(events) => {
-                Replayer::new(speed).replay(events, tx).await;
-            }
-            Err(e) => eprintln!("replay source error: {e}"),
-        }
-    });
-    Ok(rx)
+    Ok(spawn_source(|sender| async move {
+        let events = read_events(&path).await?;
+        Replayer::new(speed).replay(events, sender).await;
+        Ok(())
+    }))
+}
+
+async fn read_events(path: &str) -> Result<Vec<Event>, String> {
+    file::read_jsonl(Path::new(path))
+        .await
+        .map_err(|e| format!("cannot read events from {path}: {e}"))
 }
 
 /// Build a pipeline stage from its config.
@@ -419,45 +476,35 @@ fn mqtt_config(
 }
 
 /// Resolve a source config into a receiver fed by a background task.
-fn resolve_source(config: &SourceConfig) -> Result<mpsc::Receiver<Event>, String> {
+fn resolve_source(config: &SourceConfig, pipeline: &mut Pipeline) -> Result<Source, String> {
     match config {
         SourceConfig::File { path } => {
-            let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
             let path = path.clone();
-            tokio::spawn(async move {
-                match file::read_jsonl(Path::new(&path)).await {
-                    Ok(events) => {
-                        for event in events {
-                            if tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
+            Ok(spawn_source(|sender| async move {
+                for event in read_events(&path).await? {
+                    if sender.send(event).await.is_err() {
+                        break;
                     }
-                    Err(e) => eprintln!("file source error: {e}"),
                 }
-            });
-            Ok(rx)
+                Ok(())
+            }))
         }
-        SourceConfig::WebSocket { url } => {
-            let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-            match remote_feed_url(url)? {
-                Some(feed) => {
-                    let feed = feed.to_string();
-                    tokio::spawn(async move {
-                        fluvius_connectors::websocket::ws_remote_source(&feed, tx).await;
-                    });
-                }
-                None => {
-                    let bind = ws_bind(url);
-                    tokio::spawn(async move {
-                        if let Err(e) = fluvius_connectors::websocket::ws_source(&bind, tx).await {
-                            eprintln!("websocket source error: {e}");
-                        }
-                    });
-                }
+        SourceConfig::WebSocket { url } => match remote_feed_url(url)? {
+            Some(feed) => {
+                let feed = feed.to_string();
+                Ok(spawn_source(|sender| async move {
+                    fluvius_connectors::websocket::ws_remote_source(&feed, sender).await
+                }))
             }
-            Ok(rx)
-        }
+            None => {
+                let bind = ws_bind(url);
+                Ok(spawn_source(|sender| async move {
+                    fluvius_connectors::websocket::ws_source(&bind, sender)
+                        .await
+                        .map_err(|e| format!("cannot listen for events on {bind}: {e}"))
+                }))
+            }
+        },
         SourceConfig::Kafka {
             brokers,
             topic,
@@ -466,21 +513,21 @@ fn resolve_source(config: &SourceConfig) -> Result<mpsc::Receiver<Event>, String
             #[cfg(feature = "kafka")]
             {
                 use fluvius_connectors::kafka::{KafkaConfig, KafkaSource};
-                let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
                 let mut cfg = KafkaConfig::new(brokers.clone(), topic.clone());
                 if let Some(group) = group_id {
                     cfg = cfg.with_group(group.clone());
                 }
-                tokio::spawn(async move {
-                    if let Err(e) = KafkaSource::new(cfg).start(tx).await {
-                        eprintln!("kafka source error: {e}");
-                    }
-                });
-                Ok(rx)
+                let committable = pipeline.track_kafka_offsets(topic);
+                Ok(spawn_source(|sender| async move {
+                    KafkaSource::new(cfg)
+                        .start(sender, committable)
+                        .await
+                        .map_err(|e| format!("kafka source: {e}"))
+                }))
             }
             #[cfg(not(feature = "kafka"))]
             {
-                let _ = (brokers, topic, group_id);
+                let _ = (brokers, topic, group_id, pipeline);
                 Err(
                     "topology source type 'kafka' requires building with --features kafka"
                         .to_string(),
@@ -506,13 +553,12 @@ fn resolve_source(config: &SourceConfig) -> Result<mpsc::Receiver<Event>, String
                     *qos,
                     client_id.as_deref(),
                 )?;
-                let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
-                tokio::spawn(async move {
-                    if let Err(e) = MqttSource::new(cfg).start(tx).await {
-                        eprintln!("mqtt source error: {e}");
-                    }
-                });
-                Ok(rx)
+                Ok(spawn_source(|sender| async move {
+                    MqttSource::new(cfg)
+                        .start(sender)
+                        .await
+                        .map_err(|e| format!("mqtt source: {e}"))
+                }))
             }
             #[cfg(not(feature = "mqtt"))]
             {
@@ -530,33 +576,33 @@ fn resolve_source(config: &SourceConfig) -> Result<mpsc::Receiver<Event>, String
 fn spawn_sink(
     config: &SinkConfig,
     mut rx: mpsc::Receiver<OutputEvent>,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<JoinHandle<TaskResult>, String> {
     match config {
         SinkConfig::File { path } => {
             let path = path.clone();
             Ok(tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    if let Err(e) = file::append_jsonl(Path::new(&path), &event).await {
-                        eprintln!("file sink error: {e}");
-                        break;
-                    }
+                    file::append_jsonl(Path::new(&path), &event)
+                        .await
+                        .map_err(|e| format!("cannot write outputs to {path}: {e}"))?;
                 }
+                Ok(())
             }))
         }
         SinkConfig::Stdout => Ok(tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
-                match serde_json::to_string(&event) {
-                    Ok(line) => println!("{line}"),
-                    Err(e) => eprintln!("stdout sink error: {e}"),
-                }
+                let line =
+                    serde_json::to_string(&event).map_err(|e| format!("stdout sink: {e}"))?;
+                println!("{line}");
             }
+            Ok(())
         })),
         SinkConfig::WebSocket { url } => {
             let bind = ws_bind(url);
             Ok(tokio::spawn(async move {
-                if let Err(e) = fluvius_connectors::websocket::WsSink::start(&bind, rx).await {
-                    eprintln!("websocket sink error: {e}");
-                }
+                fluvius_connectors::websocket::WsSink::start(&bind, rx)
+                    .await
+                    .map_err(|e| format!("cannot serve outputs on {bind}: {e}"))
             }))
         }
         SinkConfig::Kafka { brokers, topic } => {
@@ -567,11 +613,11 @@ fn spawn_sink(
                 let sink = KafkaSink::new(cfg).map_err(|e| e.to_string())?;
                 Ok(tokio::spawn(async move {
                     while let Some(event) = rx.recv().await {
-                        if let Err(e) = sink.send(&event).await {
-                            eprintln!("kafka sink error: {e}");
-                            break;
-                        }
+                        sink.send(&event)
+                            .await
+                            .map_err(|e| format!("kafka sink: {e}"))?;
                     }
+                    Ok(())
                 }))
             }
             #[cfg(not(feature = "kafka"))]
@@ -604,12 +650,7 @@ fn spawn_sink(
                 )?;
                 let sink = MqttSink::new(cfg).map_err(|e| e.to_string())?;
                 Ok(tokio::spawn(async move {
-                    while let Some(event) = rx.recv().await {
-                        if let Err(e) = sink.send(&event).await {
-                            eprintln!("mqtt sink error: {e}");
-                            break;
-                        }
-                    }
+                    sink.run(rx).await.map_err(|e| format!("mqtt sink: {e}"))
                 }))
             }
             #[cfg(not(feature = "mqtt"))]
@@ -1153,7 +1194,7 @@ topic = "alerts/geofence"
             group_id: None,
         };
         assert!(
-            resolve_source(&cfg)
+            resolve_source(&cfg, &mut Pipeline::new("p"))
                 .unwrap_err()
                 .contains("--features kafka")
         );
@@ -1189,7 +1230,7 @@ topic = "alerts/geofence"
     #[test]
     fn test_mqtt_source_requires_feature() {
         assert!(
-            resolve_source(&mqtt_source(None, None))
+            resolve_source(&mqtt_source(None, None), &mut Pipeline::new("p"))
                 .unwrap_err()
                 .contains("--features mqtt")
         );
@@ -1200,9 +1241,12 @@ topic = "alerts/geofence"
     #[cfg(feature = "mqtt")]
     #[test]
     fn test_mqtt_source_fails_naming_an_unset_password_variable() {
-        let err = resolve_source(&mqtt_source(Some("sensor"), Some(UNSET_PASSWORD_VARIABLE)))
-            .err()
-            .unwrap();
+        let err = resolve_source(
+            &mqtt_source(Some("sensor"), Some(UNSET_PASSWORD_VARIABLE)),
+            &mut Pipeline::new("p"),
+        )
+        .err()
+        .unwrap();
         assert!(err.contains(UNSET_PASSWORD_VARIABLE), "{err}");
     }
 
@@ -1224,14 +1268,17 @@ topic = "alerts/geofence"
     #[cfg(feature = "mqtt")]
     #[test]
     fn test_mqtt_rejects_half_a_credential() {
-        let err = resolve_source(&mqtt_source(Some("sensor"), None))
+        let err = resolve_source(&mqtt_source(Some("sensor"), None), &mut Pipeline::new("p"))
             .err()
             .unwrap();
         assert!(err.contains("password_env"), "{err}");
 
-        let err = resolve_source(&mqtt_source(None, Some(UNSET_PASSWORD_VARIABLE)))
-            .err()
-            .unwrap();
+        let err = resolve_source(
+            &mqtt_source(None, Some(UNSET_PASSWORD_VARIABLE)),
+            &mut Pipeline::new("p"),
+        )
+        .err()
+        .unwrap();
         assert!(err.contains("username"), "{err}");
     }
 
@@ -1286,15 +1333,15 @@ topic = "alerts/geofence"
         );
     }
 
-    /// The file source reads the events the sink would receive, so a bad path is
-    /// reported by the task rather than crashing the run.
     #[tokio::test]
-    async fn test_file_source_survives_a_missing_path() {
+    async fn test_file_source_fails_on_a_missing_path() {
         let cfg = SourceConfig::File {
             path: "no/such/file.jsonl".into(),
         };
-        let mut rx = resolve_source(&cfg).unwrap();
-        assert!(rx.recv().await.is_none());
+        let mut source = resolve_source(&cfg, &mut Pipeline::new("missing")).unwrap();
+        assert!(source.events.recv().await.is_none());
+        let error = source.task.await.unwrap().unwrap_err();
+        assert!(error.contains("no/such/file.jsonl"), "{error}");
     }
 
     // File source and sink run end to end without a broker.
