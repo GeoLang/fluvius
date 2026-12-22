@@ -29,5 +29,5 @@ jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
 futures = "0.3"
