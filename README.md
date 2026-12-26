@@ -33,6 +33,7 @@ It runs as one `fluvius` binary, with no JVM.
 - **Stdout**: sink only, one JSON line per output.
 - **Kafka** (rdkafka): consumer source and producer sink over JSON events. `group_id` defaults to `fluvius`. An offset is committed once its event is processed, or with checkpoints on, once a checkpoint covers it. Needs `--features kafka`, which builds a vendored librdkafka with cmake and a C compiler.
 - **MQTT** (rumqttc): subscriber source and publisher sink for JSON events over plain TCP. Enable `--features mqtt` and use a `broker_url` such as `mqtt://localhost:1883`. The `tls` feature is for WebSocket feeds. A topology can set `username`, `qos` (0, 1 or 2), `client_id`, and `password_env`. If `password_env` names an unset variable, startup fails. A lost connection is retried like a WebSocket feed, and a run ends once the broker has every output. A broker that refuses the connection fails the run.
+- **agora**: [`mqtt-to-agora`](#mqtt-to-agora) sends sensor readings from an MQTT broker to a live map. Needs `--features mqtt`.
 
 A default build rejects a topology that uses Kafka, MQTT or a `wss://` feed at startup and names the missing feature.
 
@@ -191,12 +192,38 @@ Send events to the source socket as JSON, one per message. Every output is broad
 
 `geofence`, `proximity` and `trajectory` run one operator over a file and print the alerts, with no topology. `run --input events.jsonl --output alerts.jsonl` copies every event through to the output file, and `--min-speed` keeps only events at or above that speed in m/s.
 
+### mqtt-to-agora
+
+Sends sensor readings from an MQTT broker to a live map in [agora](https://github.com/GeoLang/agora). Create a feed on the map with `POST /documents/{id}/feeds` and put its token in `AGORA_FEED_TOKEN`.
+
+```bash
+cargo install --path crates/fluvius-cli --features mqtt
+
+# plant/boiler-1/temperature with the payload 71.5
+fluvius mqtt-to-agora --broker-url mqtt://localhost:1883 \
+  --topic 'plant/{asset}/{kind}' --agora-url ws://localhost:3000/feeds/ws
+
+# devices/th-7/up with the payload {"ts": 1798273800, "data": {"t": 18.5, "h": 40}}
+fluvius mqtt-to-agora --broker-url mqtt://localhost:1883 \
+  --topic 'devices/{asset}/up' --agora-url ws://localhost:3000/feeds/ws \
+  --value temperature=/data/t --value humidity=/data/h --time /ts
+```
+
+- `--topic` takes one `{asset}` level, at most one `{kind}` level, and the MQTT wildcards `+` and `#`. Without `{kind}`, every `--value` starts with the kind.
+- `--value` is a JSON pointer to a number. A payload that has only some of the values gives readings for those.
+- `--time` is a JSON pointer to RFC 3339 text or Unix seconds. Without it a reading gets its arrival time, and retained messages are skipped since their age is unknown.
+- `--username`, `--password-env`, `--qos` and `--client-id` are the topology's MQTT keys. Give each process its own `--client-id`, since a broker disconnects the older of two clients with the same one.
+- A `wss://` address needs `--features tls`. The broker connection is always plain TCP.
+
+A message that gives no reading is skipped with a warning. Agora takes 200 readings a second from a feed. Up to 8192 readings wait in memory while agora is unreachable or readings arrive faster than that, then the oldest are dropped with a warning. A revoked feed, an invalid token or a refused broker login ends the command with exit code 1.
+
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                        fluvius-cli                               │
 │  Commands: run │ serve │ geofence │ proximity │ trajectory      │
+│            mqtt-to-agora                                        │
 ├─────────────────────────────────────────────────────────────────┤
 │       fluvius-geo              │     fluvius-connectors          │
 │  Geofence │ Proximity         │  WebSocket │ File               │

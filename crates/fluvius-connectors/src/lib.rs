@@ -2,6 +2,7 @@
 //!
 //! Source and sink adapters for external systems.
 
+pub mod agora;
 pub mod file;
 #[cfg(feature = "kafka")]
 pub mod kafka;

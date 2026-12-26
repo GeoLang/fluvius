@@ -82,6 +82,9 @@ enum Command {
         #[arg(long, default_value = "50.0")]
         max_speed: f64,
     },
+    /// Send sensor readings from an MQTT broker to a live map in agora
+    #[cfg(feature = "mqtt")]
+    MqttToAgora(fluvius_cli::mqtt_to_agora::MqttToAgora),
 }
 
 #[tokio::main]
@@ -107,6 +110,13 @@ async fn main() {
         } => cmd_geofence(&input, &bounds, &zone_name).await,
         Command::Proximity { input, threshold } => cmd_proximity(&input, threshold).await,
         Command::Trajectory { input, max_speed } => cmd_trajectory(&input, max_speed).await,
+        #[cfg(feature = "mqtt")]
+        Command::MqttToAgora(arguments) => {
+            if let Err(e) = arguments.run().await {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 

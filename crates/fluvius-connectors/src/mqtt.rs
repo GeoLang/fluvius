@@ -6,7 +6,7 @@ use std::time::Duration;
 use fluvius_core::event::{Event, OutputEvent};
 use rumqttc::{
     AsyncClient, ConnectReturnCode, ConnectionError, Event as MqttEvent, EventLoop, MqttOptions,
-    Outgoing, Packet, QoS,
+    Outgoing, Packet, Publish, QoS, SubscribeReasonCode,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -143,6 +143,52 @@ async fn wait_to_reconnect(
     Ok(())
 }
 
+pub struct Subscription {
+    config: MqttConfig,
+    client: AsyncClient,
+    eventloop: EventLoop,
+    delay: Duration,
+}
+
+impl Subscription {
+    pub fn new(config: MqttConfig) -> Result<Self, MqttError> {
+        config.validate()?;
+        let (client, eventloop) = AsyncClient::new(config.options()?, 100);
+        Ok(Self {
+            config,
+            client,
+            eventloop,
+            delay: RECONNECT_FIRST_DELAY,
+        })
+    }
+
+    pub async fn next_message(&mut self) -> Result<Publish, MqttError> {
+        loop {
+            match self.eventloop.poll().await {
+                Ok(MqttEvent::Incoming(Packet::ConnAck(_))) => {
+                    self.delay = RECONNECT_FIRST_DELAY;
+                    // brokers drop the subscriptions of a clean session on disconnect
+                    self.client
+                        .subscribe(&self.config.topic, self.config.qos.into())
+                        .await
+                        .map_err(|e| MqttError::Connection(e.to_string()))?;
+                }
+                Ok(MqttEvent::Incoming(Packet::SubAck(answer)))
+                    if answer.return_codes.contains(&SubscribeReasonCode::Failure) =>
+                {
+                    return Err(MqttError::Connection(format!(
+                        "{} refused the subscription to {}",
+                        self.config.broker_url, self.config.topic
+                    )));
+                }
+                Ok(MqttEvent::Incoming(Packet::Publish(publish))) => return Ok(publish),
+                Ok(_) => {}
+                Err(e) => wait_to_reconnect(&self.config.broker_url, e, &mut self.delay).await?,
+            }
+        }
+    }
+}
+
 /// MQTT subscriber source, reads events from an MQTT topic.
 pub struct MqttSource {
     config: MqttConfig,
@@ -156,32 +202,16 @@ impl MqttSource {
     /// Subscribe and forward decoded events until the receiver is dropped. A lost
     /// connection is retried, a connection the broker refuses fails.
     pub async fn start(&self, sender: mpsc::Sender<Event>) -> Result<(), MqttError> {
-        self.config.validate()?;
-        let (client, mut eventloop) = AsyncClient::new(self.config.options()?, 100);
-        let mut delay = RECONNECT_FIRST_DELAY;
-
+        let mut subscription = Subscription::new(self.config.clone())?;
         loop {
-            match eventloop.poll().await {
-                Ok(MqttEvent::Incoming(Packet::ConnAck(_))) => {
-                    delay = RECONNECT_FIRST_DELAY;
-                    // brokers drop the subscriptions of a clean session on disconnect
-                    client
-                        .subscribe(&self.config.topic, self.config.qos.into())
-                        .await
-                        .map_err(|e| MqttError::Connection(e.to_string()))?;
-                }
-                Ok(MqttEvent::Incoming(Packet::Publish(publish))) => {
-                    match decode_event(&publish.payload) {
-                        Ok(event) => {
-                            if sender.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => eprintln!("Warning: skipping malformed mqtt message: {e}"),
+            let message = subscription.next_message().await?;
+            match decode_event(&message.payload) {
+                Ok(event) => {
+                    if sender.send(event).await.is_err() {
+                        break;
                     }
                 }
-                Ok(_) => {}
-                Err(e) => wait_to_reconnect(&self.config.broker_url, e, &mut delay).await?,
+                Err(e) => eprintln!("Warning: skipping malformed mqtt message: {e}"),
             }
         }
         Ok(())
@@ -450,6 +480,25 @@ mod tests {
         let (sender, _events) = mpsc::channel(10);
         let error = MqttSource::new(config).start(sender).await.unwrap_err();
         assert!(error.to_string().contains("NotAuthorized"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn source_fails_when_the_broker_refuses_the_subscription() {
+        let (listener, config) = broker().await;
+        tokio::spawn(async move {
+            let mut stream = accept_client(&listener, ACCEPTED).await;
+            let (_, body) = read_packet(&mut stream).await;
+            stream
+                .write_all(&[0x90, 3, body[0], body[1], 0x80])
+                .await
+                .unwrap();
+            // rumqttc reports a closed connection before the packets it read from it
+            std::future::pending::<()>().await;
+        });
+
+        let (sender, _events) = mpsc::channel(10);
+        let error = MqttSource::new(config).start(sender).await.unwrap_err();
+        assert!(error.to_string().contains("subscription"), "{error}");
     }
 
     #[tokio::test]

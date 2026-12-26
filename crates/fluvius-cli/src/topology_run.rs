@@ -430,7 +430,7 @@ fn compile_condition(condition: &str) -> Result<Predicate, String> {
 /// Build a connector config from the topology fields, reading the password out of the
 /// environment variable the topology names.
 #[cfg(feature = "mqtt")]
-fn mqtt_config(
+pub(crate) fn mqtt_config(
     broker_url: &str,
     topic: &str,
     username: Option<&str>,

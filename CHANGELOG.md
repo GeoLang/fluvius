@@ -6,6 +6,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- 2026-12-26: `fluvius mqtt-to-agora` sends sensor readings from an MQTT broker to a live
+  map in agora. The asset and kind come from the topic, the values and the time from the
+  payload. Needs the `mqtt` feature.
 - 2026-08-30: `[pipeline.checkpoint]` makes a run resumable. `StatefulOperator`
   gained `snapshot` and `restore`, implemented by every stateful operator and by
   the window assigner, and the runner restores the latest checkpoint before the
@@ -30,6 +33,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- 2026-12-26: an MQTT source waited forever when the broker refused its subscription. The
+  run fails.
 - 2026-12-17: with `max_lateness_secs` above 0, a tumbling window summary also held the
   events of the next window that arrived before it closed. Those events now wait, so
   their alerts are up to `max_lateness_secs` late.
